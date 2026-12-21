@@ -1,0 +1,17 @@
+[package]
+name = "vinenode-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VineNode service supervisor (vined)"
+
+[[bin]]
+name = "vined"
+path = "src/bin/vined.rs"
+
+[dependencies]
+vinenode-core = { path = "../vinenode-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true

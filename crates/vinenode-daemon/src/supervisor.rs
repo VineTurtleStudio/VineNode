@@ -1,0 +1,600 @@
+//! Per-service supervisor: spawns the child hidden, captures its output,
+//! restarts it according to policy, and records exit diagnostics.
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vinenode_core::{RestartPolicy, ServiceConfig, ServiceKind};
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RING_CAP: usize = 2000;
+
+pub type Shared = Arc<Mutex<ServiceShared>>;
+pub type Reply = oneshot::Sender<Result<(), String>>;
+
+pub enum Ctrl {
+    Start(Reply),
+    Stop { force: bool, reply: Reply },
+    Restart(Reply),
+    Send { line: String, reply: Reply },
+    SetAuto { enabled: bool, reply: Reply },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitInfo {
+    pub at: String,
+    pub code: Option<i32>,
+    pub uptime_secs: u64,
+    /// requested | normal | oom | crash | spawn-failed
+    pub kind: String,
+    pub diag_file: Option<String>,
+}
+
+pub struct ServiceShared {
+    pub cfg: ServiceConfig,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub started_at: Option<DateTime<Local>>,
+    pub failures: u32,
+    pub auto_restart: bool,
+    pub last_exit: Option<ExitInfo>,
+    pub ring: VecDeque<String>,
+    pub log_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub uptime_secs: Option<u64>,
+    pub failures: u32,
+    pub auto_restart: bool,
+    pub last_exit: Option<ExitInfo>,
+    pub log_file: String,
+    pub port: Option<u16>,
+}
+
+pub struct ServiceHandle {
+    pub tx: mpsc::Sender<Ctrl>,
+    pub shared: Shared,
+}
+
+impl ServiceHandle {
+    pub fn snapshot(&self) -> ServiceStatus {
+        let s = self.shared.lock().unwrap();
+        let uptime = s
+            .started_at
+            .map(|t| (Local::now() - t).num_seconds().max(0) as u64);
+        ServiceStatus {
+            id: s.cfg.id.clone(),
+            name: s.cfg.name.clone(),
+            kind: s.cfg.kind.as_str().to_string(),
+            status: s.status.clone(),
+            pid: s.pid,
+            started_at: s.started_at.map(|t| t.to_rfc3339()),
+            uptime_secs: uptime,
+            failures: s.failures,
+            auto_restart: s.auto_restart,
+            last_exit: s.last_exit.clone(),
+            log_file: s.log_path.display().to_string(),
+            port: s.cfg.health.port,
+        }
+    }
+
+    pub fn tail(&self, n: usize) -> Vec<String> {
+        let s = self.shared.lock().unwrap();
+        let len = s.ring.len();
+        s.ring.iter().skip(len.saturating_sub(n)).cloned().collect()
+    }
+
+    pub fn is_running(&self) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.pid.is_some()
+    }
+}
+
+pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
+    let (tx, rx) = mpsc::channel(64);
+    let log_path = data_dir.join("logs").join(format!("{}.log", cfg.id));
+    let _ = std::fs::create_dir_all(log_path.parent().unwrap_or(Path::new(".")));
+    let shared: Shared = Arc::new(Mutex::new(ServiceShared {
+        cfg: cfg.clone(),
+        status: "stopped".into(),
+        pid: None,
+        started_at: None,
+        failures: 0,
+        auto_restart: true,
+        last_exit: None,
+        ring: VecDeque::with_capacity(RING_CAP),
+        log_path,
+    }));
+    let worker = shared.clone();
+    let data = data_dir.to_path_buf();
+    tokio::spawn(async move { run_service(cfg, rx, worker, data).await });
+    ServiceHandle { tx, shared }
+}
+
+struct OutLine {
+    stream: u8,
+    text: String,
+}
+
+async fn pump<R: AsyncRead + Unpin>(r: R, stream: u8, tx: mpsc::Sender<OutLine>) {
+    let mut lines = BufReader::new(r).lines();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(text)) => {
+                if tx.send(OutLine { stream, text }).await.is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn push_line(shared: &Shared, stream: u8, text: &str) {
+    let mut s = shared.lock().unwrap();
+    let line = if stream == 2 { format!("[stderr] {text}") } else { text.to_string() };
+    if s.ring.len() >= RING_CAP {
+        s.ring.pop_front();
+    }
+    s.ring.push_back(line.clone());
+    let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.log_path) {
+        let _ = writeln!(f, "[{stamp}] {text}");
+    }
+    // startup detection
+    if s.status == "starting" {
+        if let Some(pat) = s.cfg.health.startup_pattern.clone() {
+            if !pat.is_empty() && text.contains(&pat) {
+                s.status = "running".into();
+            }
+        }
+    }
+}
+
+fn log_daemon(data_dir: &Path, msg: &str) {
+    let dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("vined.log")) {
+        let _ = writeln!(f, "[{stamp}] {msg}");
+    }
+}
+
+pub fn audit(data_dir: &Path, service: &str, line: &str) {
+    let dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("audit.log")) {
+        let _ = writeln!(f, "[{stamp}] {service}: {line}");
+    }
+}
+
+fn write_diag(
+    data_dir: &Path,
+    cfg: &ServiceConfig,
+    pid: Option<u32>,
+    code: Option<i32>,
+    uptime_secs: u64,
+    kind: &str,
+    ring: &VecDeque<String>,
+) -> Option<String> {
+    #[derive(Serialize)]
+    struct Diag<'a> {
+        detected_at: String,
+        service: &'a str,
+        last_pid: Option<u32>,
+        exit_code: Option<i32>,
+        uptime_secs: u64,
+        classification: &'a str,
+        hs_err: Option<String>,
+        log_tail: Vec<String>,
+    }
+    let hs = std::fs::read_dir(&cfg.workdir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with("hs_err_pid") && n.ends_with(".log")
+                })
+                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                .map(|e| e.path().display().to_string())
+        })
+        .flatten();
+    let len = ring.len();
+    let tail: Vec<String> = ring.iter().skip(len.saturating_sub(40)).cloned().collect();
+    let diag = Diag {
+        detected_at: Local::now().to_rfc3339(),
+        service: &cfg.id,
+        last_pid: pid,
+        exit_code: code,
+        uptime_secs,
+        classification: kind,
+        hs_err: hs,
+        log_tail: tail,
+    };
+    let dir = data_dir.join("services").join(&cfg.id).join("exit");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("exit-{}.json", Local::now().format("%Y%m%d-%H%M%S")));
+    let body = serde_json::to_string_pretty(&diag).ok()?;
+    std::fs::write(&path, body).ok()?;
+    Some(path.display().to_string())
+}
+
+async fn launch(
+    cfg: &ServiceConfig,
+    child: &mut Option<Child>,
+    stdin: &mut Option<ChildStdin>,
+    line_rx: &mut Option<mpsc::Receiver<OutLine>>,
+    shared: &Shared,
+) -> Result<u32, String> {
+    let (prog, args) = match cfg.kind {
+        ServiceKind::McJava => cfg.mc_command()?,
+        ServiceKind::Process => cfg.program_command()?,
+    };
+    let prog_path = {
+        let p = PathBuf::from(&prog);
+        if p.is_absolute() {
+            p
+        } else {
+            let joined = Path::new(&cfg.workdir).join(&p);
+            if joined.exists() {
+                joined
+            } else if p.exists() {
+                p
+            } else {
+                joined
+            }
+        }
+    };
+    let mut cmd = Command::new(&prog_path);
+    cmd.args(&args)
+        .current_dir(&cfg.workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    for (k, v) in &cfg.launch.env {
+        cmd.env(k, v);
+    }
+    let mut c = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {} failed: {e}", prog_path.display()))?;
+    let pid = c.id().unwrap_or(0);
+    *stdin = c.stdin.take();
+    let (tx, rx) = mpsc::channel::<OutLine>(1024);
+    if let Some(so) = c.stdout.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move { pump(so, 1, tx).await });
+    }
+    if let Some(se) = c.stderr.take() {
+        tokio::spawn(async move { pump(se, 2, tx).await });
+    }
+    *line_rx = Some(rx);
+    *child = Some(c);
+    {
+        let mut s = shared.lock().unwrap();
+        s.pid = Some(pid);
+        s.started_at = Some(Local::now());
+        s.status = "starting".into();
+        if s.cfg.health.startup_pattern.as_deref().unwrap_or("").is_empty() && s.cfg.health.port.is_none() {
+            s.status = "running".into();
+        }
+    }
+    Ok(pid)
+}
+
+async fn write_stdin(stdin: &mut Option<ChildStdin>, line: &str) -> Result<(), String> {
+    match stdin.as_mut() {
+        Some(si) => {
+            si.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+            si.flush().await.map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        None => Err("service has no open stdin (not running)".into()),
+    }
+}
+
+async fn port_open(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    matches!(
+        tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn run_service(
+    cfg: ServiceConfig,
+    mut rx: mpsc::Receiver<Ctrl>,
+    shared: Shared,
+    data_dir: PathBuf,
+) {
+    let mut child: Option<Child> = None;
+    let mut stdin: Option<ChildStdin> = None;
+    let mut line_rx: Option<mpsc::Receiver<OutLine>> = None;
+    let mut stopping = false;
+    let mut pending_restart = false;
+    let mut stop_deadline: Option<Instant> = None;
+    let mut restart_at: Option<Instant> = None;
+    let mut start_deadline: Option<Instant> = None;
+    let mut spawned_at: Option<Instant> = None;
+    let mut running_since: Option<Instant> = None;
+
+    loop {
+        let now = Instant::now();
+        let mut next = now + Duration::from_secs(1);
+        for t in [stop_deadline, restart_at, start_deadline].into_iter().flatten() {
+            if t < next {
+                next = t;
+            }
+        }
+        let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(next));
+
+        tokio::select! {
+            ctrl = rx.recv() => {
+                match ctrl {
+                    Some(Ctrl::Start(reply)) => {
+                        if child.is_some() {
+                            let _ = reply.send(Err("already running".into()));
+                        } else {
+                            restart_at = None;
+                            stopping = false;
+                            pending_restart = false;
+                            stop_deadline = None;
+                            { let mut s = shared.lock().unwrap(); s.failures = 0; s.last_exit = None; }
+                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                                Ok(pid) => {
+                                    spawned_at = Some(Instant::now());
+                                    running_since = None;
+                                    start_deadline = Some(Instant::now() + Duration::from_secs(cfg.health.startup_timeout_secs));
+                                    let _ = reply.send(Ok(()));
+                                    log_daemon(&data_dir, &format!("{}: started pid {pid}", cfg.id));
+                                }
+                                Err(e) => {
+                                    let diag = write_diag(&data_dir, &cfg, None, None, 0, "spawn-failed", &shared.lock().unwrap().ring);
+                                    let mut s = shared.lock().unwrap();
+                                    s.status = "crashed".into();
+                                    s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag });
+                                    log_daemon(&data_dir, &format!("{}: {e}", cfg.id));
+                                    let _ = reply.send(Err(e));
+                                }
+                            }
+                        }
+                    }
+                    Some(Ctrl::Stop { force, reply }) => {
+                        if let Some(c) = child.as_mut() {
+                            if force {
+                                let _ = c.kill().await;
+                            } else {
+                                stopping = true;
+                                stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
+                                if let Some(stop_line) = cfg.stop_line() {
+                                    { let mut s = shared.lock().unwrap(); s.status = "stopping".into(); }
+                                    let _ = write_stdin(&mut stdin, &stop_line).await;
+                                } else {
+                                    let _ = c.kill().await;
+                                }
+                            }
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            restart_at = None;
+                            { let mut s = shared.lock().unwrap(); s.status = "stopped".into(); s.failures = 0; }
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Some(Ctrl::Restart(reply)) => {
+                        restart_at = None;
+                        if child.is_some() {
+                            pending_restart = true;
+                            stopping = true;
+                            stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
+                            if let Some(stop_line) = cfg.stop_line() {
+                                { let mut s = shared.lock().unwrap(); s.status = "stopping".into(); }
+                                let _ = write_stdin(&mut stdin, &stop_line).await;
+                            } else if let Some(c) = child.as_mut() {
+                                let _ = c.kill().await;
+                            }
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            stopping = false;
+                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                                Ok(_) => {
+                                    spawned_at = Some(Instant::now());
+                                    running_since = None;
+                                    start_deadline = Some(Instant::now() + Duration::from_secs(cfg.health.startup_timeout_secs));
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(e) => { let _ = reply.send(Err(e)); }
+                            }
+                        }
+                    }
+                    Some(Ctrl::Send { line, reply }) => {
+                        let res = write_stdin(&mut stdin, &line).await;
+                        if res.is_ok() {
+                            audit(&data_dir, &cfg.id, &line);
+                            push_line(&shared, 3, &format!("> {line}"));
+                        }
+                        let _ = reply.send(res);
+                    }
+                    Some(Ctrl::SetAuto { enabled, reply }) => {
+                        let mut s = shared.lock().unwrap();
+                        s.auto_restart = enabled;
+                        if enabled && s.status == "crashed" {
+                            s.status = "stopped".into();
+                            s.failures = 0;
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(Ctrl::Shutdown) | None => {
+                        if let Some(c) = child.as_mut() {
+                            let _ = c.kill().await;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            line = async { line_rx.as_mut().unwrap().recv().await }, if line_rx.is_some() => {
+                match line {
+                    Some(l) => {
+                        push_line(&shared, l.stream, &l.text);
+                        if running_since.is_none() && shared.lock().unwrap().status == "running" {
+                            running_since = Some(Instant::now());
+                            start_deadline = None;
+                        }
+                    }
+                    None => { line_rx = None; }
+                }
+            }
+
+            st = async { child.as_mut().unwrap().wait().await }, if child.is_some() => {
+                let exit_code = st.ok().and_then(|s| s.code());
+                let now_inst = Instant::now();
+                let uptime = spawned_at.map(|s| now_inst.duration_since(s).as_secs()).unwrap_or(0);
+                let was_stopping = stopping;
+                let want_restart = pending_restart;
+                stopping = false;
+                pending_restart = false;
+                stop_deadline = None;
+                start_deadline = None;
+                child = None;
+                stdin = None;
+                // drain lines that arrived before exit
+                if let Some(mut r) = line_rx.take() {
+                    while let Ok(l) = r.try_recv() {
+                        push_line(&shared, l.stream, &l.text);
+                    }
+                }
+                let last_pid = { shared.lock().unwrap().pid.take() };
+                let ring_oom = { shared.lock().unwrap().ring.iter().rev().take(200).any(|l| l.contains("OutOfMemoryError")) };
+                let kind = if was_stopping { "requested" }
+                    else if ring_oom { "oom" }
+                    else if exit_code == Some(0) { "normal" }
+                    else { "crash" };
+                let diag = write_diag(&data_dir, &cfg, last_pid, exit_code, uptime, kind, &shared.lock().unwrap().ring);
+                { let mut s = shared.lock().unwrap();
+                  s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone() });
+                  s.started_at = None; s.ring.push_back(format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"));
+                }
+                log_daemon(&data_dir, &format!("{}: exited code={exit_code:?} kind={kind} uptime={uptime}s", cfg.id));
+                spawned_at = None;
+                running_since = None;
+
+                if want_restart {
+                    { let mut s = shared.lock().unwrap(); s.failures = 0; }
+                    match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                        Ok(pid) => {
+                            spawned_at = Some(Instant::now());
+                            start_deadline = Some(Instant::now() + Duration::from_secs(cfg.health.startup_timeout_secs));
+                            log_daemon(&data_dir, &format!("{}: restarted pid {pid}", cfg.id));
+                        }
+                        Err(e) => { let mut s = shared.lock().unwrap(); s.status = "crashed".into(); log_daemon(&data_dir, &format!("{}: {e}", cfg.id)); }
+                    }
+                } else if was_stopping {
+                    let mut s = shared.lock().unwrap();
+                    s.status = "stopped".into();
+                    s.failures = 0;
+                } else {
+                    let (auto, policy, max_failures, backoff, stable) = {
+                        let s = shared.lock().unwrap();
+                        (s.auto_restart, cfg.restart.policy, cfg.restart.max_failures, cfg.restart.backoff.clone(), cfg.restart.stable_secs)
+                    };
+                    let should = auto && match policy {
+                        RestartPolicy::Never => false,
+                        RestartPolicy::Always => true,
+                        RestartPolicy::OnFailure => kind != "normal",
+                    };
+                    let mut s = shared.lock().unwrap();
+                    if should {
+                        if uptime >= stable { s.failures = 0; }
+                        s.failures += 1;
+                        if s.failures > max_failures {
+                            s.status = "crashed".into();
+                            log_daemon(&data_dir, &format!("{}: circuit breaker tripped after {} failures", cfg.id, s.failures));
+                        } else {
+                            let list = if backoff.is_empty() { vec![5] } else { backoff };
+                            let delay = list[((s.failures - 1) as usize).min(list.len() - 1)];
+                            s.status = "backoff".into();
+                            restart_at = Some(Instant::now() + Duration::from_secs(delay));
+                            log_daemon(&data_dir, &format!("{}: restart in {delay}s (failure {})", cfg.id, s.failures));
+                        }
+                    } else {
+                        s.status = "stopped".into();
+                    }
+                }
+            }
+
+            _ = timer => {
+                let now_inst = Instant::now();
+                if let Some(sd) = stop_deadline {
+                    if now_inst >= sd {
+                        stop_deadline = None;
+                        if let Some(c) = child.as_mut() {
+                            let _ = c.kill().await;
+                            log_daemon(&data_dir, &format!("{}: graceful stop timed out, killed", cfg.id));
+                        }
+                    }
+                }
+                if let Some(rd) = restart_at {
+                    if now_inst >= rd {
+                        restart_at = None;
+                        match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                            Ok(pid) => {
+                                spawned_at = Some(Instant::now());
+                                running_since = None;
+                                start_deadline = Some(Instant::now() + Duration::from_secs(cfg.health.startup_timeout_secs));
+                                log_daemon(&data_dir, &format!("{}: auto-started pid {pid}", cfg.id));
+                            }
+                            Err(e) => {
+                                let diag = write_diag(&data_dir, &cfg, None, None, 0, "spawn-failed", &shared.lock().unwrap().ring);
+                                let mut s = shared.lock().unwrap();
+                                s.failures += 1;
+                                s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag });
+                                if s.failures > cfg.restart.max_failures { s.status = "crashed".into(); }
+                                else { s.status = "backoff".into(); restart_at = Some(Instant::now() + Duration::from_secs(5)); }
+                                log_daemon(&data_dir, &format!("{}: {e}", cfg.id));
+                            }
+                        }
+                    }
+                }
+                // startup readiness: port check, or give up waiting after the timeout
+                if let Some(dl) = start_deadline {
+                    let (status, port) = { let s = shared.lock().unwrap(); (s.status.clone(), s.cfg.health.port) };
+                    if status == "starting" {
+                        let mut ready = false;
+                        if let Some(p) = port { if port_open(p).await { ready = true; } }
+                        if ready {
+                            shared.lock().unwrap().status = "running".into();
+                            running_since = Some(Instant::now());
+                            start_deadline = None;
+                        } else if now_inst >= dl {
+                            shared.lock().unwrap().status = "running".into();
+                            running_since = Some(Instant::now());
+                            start_deadline = None;
+                            log_daemon(&data_dir, &format!("{}: startup marker not seen within timeout, treating as running", cfg.id));
+                        }
+                    } else {
+                        start_deadline = None;
+                    }
+                }
+            }
+        }
+    }
+}

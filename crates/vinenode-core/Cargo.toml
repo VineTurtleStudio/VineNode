@@ -1,0 +1,11 @@
+[package]
+name = "vinenode-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VineNode core: service model and Minecraft server.properties editing"
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+chrono.workspace = true

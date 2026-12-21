@@ -1,0 +1,19 @@
+id = "vinechat"
+name = "VineChat Server"
+kind = "process"
+workdir = 'C:\VineTurtleStudio\VineChat'
+
+[launch]
+program = 'bin\vinechat-server.exe'
+args = ["-addr", ":8080", "-data", 'C:\VineTurtleStudio\VineChat\data']
+
+[restart]
+policy = "on-failure"
+backoff = [3, 5, 10]
+
+[health]
+port = 8080
+
+[autostart]
+enabled = true
+trigger = "logon"

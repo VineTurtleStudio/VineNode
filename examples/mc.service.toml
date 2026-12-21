@@ -1,0 +1,28 @@
+id = "mc"
+name = "GrapeLeaf MC"
+kind = "mc-java"
+workdir = 'C:\VineTurtleStudio\MinecraftServer'
+
+[launch]
+java = 'java\bin\java.exe'
+jar = "server.jar"
+xms = "2G"
+xmx = "6G"
+
+[restart]
+policy = "on-failure"
+backoff = [5, 10, 20, 60]
+max_failures = 5
+stable_secs = 60
+
+[health]
+port = 25565
+startup_pattern = "Done ("
+
+[control]
+stop_command = "stop"
+stop_timeout_secs = 60
+
+[autostart]
+enabled = true
+trigger = "logon"

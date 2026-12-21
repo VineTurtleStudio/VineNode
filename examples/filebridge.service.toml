@@ -1,0 +1,16 @@
+id = "filebridge"
+name = "FileBridge"
+kind = "process"
+workdir = 'C:\VineTurtleStudio\FileBridge'
+
+[launch]
+program = 'C:\Env\nodejs\node-v24.22.2\node.exe'
+args = ["server.js"]
+
+[restart]
+policy = "on-failure"
+backoff = [3, 5, 10]
+
+[autostart]
+enabled = true
+trigger = "logon"

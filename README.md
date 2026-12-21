@@ -1,0 +1,102 @@
+# VineNode
+
+本机常驻服务的统一托管程序：所有服务跑在一个无窗口的守护进程下，由桌面控制台统一看终端、改配置、启停和查崩溃原因。绿色免安装。
+
+方案文档：`C:\VineTurtleStudio\Docs\VineNode建设方案.md`
+
+## 当前进度
+
+- **M0 已落地**：workspace 骨架、`vined` 守护（单实例命名管道、服务模型 `service.toml`、进程/日志托管、IPC、CLI）
+- **M1 部分落地**：状态机、退避重启、失败熔断、维护模式（`auto on|off`）、优雅停止（stdin 停止命令 + 超时强杀）、启动就绪判定（日志标记 / 端口）、退出诊断 JSON、audit 日志、日志落盘
+- **未做**：Tauri 控制台（M2）、PTY/ConPTY 终端、`server.properties` 表单（M3）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包（M6）
+
+## 目录
+
+```
+Cargo.toml                     workspace
+crates/vinenode-core/          服务模型、配置加载、server.properties 读写
+crates/vinenode-daemon/        守护进程 vined（lib + bin）
+examples/                      现役服务的 service.toml 样例
+data/                          （运行时生成，不进仓库）
+  services/<id>/service.toml   服务定义
+  services/<id>/exit/          退出诊断 exit-<时间>.json
+  logs/<id>.log                每个服务的输出日志
+  logs/vined.log               守护事件
+  logs/audit.log               经 stdin 发过的命令
+```
+
+数据目录默认是 `vined.exe` 同级的 `data\`，环境变量 `VINENODE_DATA` 可覆盖（测试用）。
+
+## 构建
+
+```powershell
+cargo build            # 调试
+cargo build --release  # 产物 target\release\vined.exe
+```
+
+## 使用
+
+```powershell
+vined daemon                 # 前台跑守护（无参等价）
+vined status [--json]        # 服务状态表
+vined start <id>
+vined stop <id> [--force]    # 默认走 stop_command，超时再强杀；--force 直接杀
+vined restart <id>
+vined send <id> <line...>    # 往服务 stdin 发一行（MC 控制台命令）
+vined logs <id> [-n 50]      # 最近输出（内存环形缓冲，最多 2000 行）
+vined auto <id> on|off       # 维护模式：off 后进程退出不再自动拉起
+vined shutdown               # 停止所有服务并退出守护
+```
+
+IPC 是命名管道 `\\.\pipe\vinenode`，每行一个 JSON：
+`{"cmd":"status"}`、`{"cmd":"start","id":"mc"}`、`{"cmd":"stop","id":"mc","force":false}`、`{"cmd":"restart","id":"mc"}`、`{"cmd":"send","id":"mc","line":"say hi"}`、`{"cmd":"auto-restart","id":"mc","enabled":false}`、`{"cmd":"logs","id":"mc","lines":50}`、`{"cmd":"shutdown"}`。
+同一时刻只允许一个 `vined` 实例（第二次启动会因管道已被占用直接退出）。
+
+## service.toml
+
+```toml
+id = "mc"
+name = "GrapeLeaf MC"
+kind = "mc-java"                  # mc-java | process
+workdir = 'C:\VineTurtleStudio\MinecraftServer'
+
+[launch]
+java = 'java\bin\java.exe'        # mc-java：相对 workdir
+jar = "server.jar"
+xms = "2G"
+xmx = "6G"
+extra_args = []
+# process：
+# program = 'bin\vinechat-server.exe'
+# args = ["-addr", ":8080"]
+# env = { KEY = "VALUE" }
+
+[restart]
+policy = "on-failure"             # always | on-failure | never
+backoff = [5, 10, 20, 60]         # 第 N 次连续失败等 backoff[min(N-1, len-1)] 秒
+max_failures = 5                  # 超过后进入 crashed，不再自动拉起
+stable_secs = 60                  # 运行满这么久退出，失败计数清零
+
+[health]
+port = 25565                      # 端口可连即视为就绪（可选）
+startup_pattern = "Done ("        # 输出出现该子串即 running（可选）
+startup_timeout_secs = 120
+
+[control]
+stop_command = "stop"             # 优雅停止写给 stdin 的一行；mc-java 默认 stop
+stop_timeout_secs = 60
+
+[autostart]
+enabled = true                    # 守护启动时自动拉起
+trigger = "logon"
+```
+
+状态值：`stopped` / `starting` / `running` / `stopping` / `backoff` / `crashed`。
+
+退出诊断 `classification`：`requested`（人工停止/重启）、`normal`（退出码 0）、`oom`（日志出现 OutOfMemoryError）、`crash`（其他非零退出）、`spawn-failed`（命令起不来，常见于路径写错）。
+
+## 注意
+
+- 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；`vined shutdown` 会结束所有托管子进程。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
+- `start.bat` 仍然能手工起 MC，但会绕开守护并触发守护再起一个实例（端口冲突）；由 VineNode 托管后停掉旧 `GrapeLeaf-MC-Watchdog` 任务和启动快捷方式。
+- `terminal = "pty"` 字段已保留，ConPTY 还没接。
