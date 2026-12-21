@@ -9,7 +9,8 @@
 - **M0 已落地**：workspace 骨架、`vined` 守护（单实例命名管道、服务模型 `service.toml`、进程/日志托管、IPC、CLI）
 - **M1 部分落地**：状态机、退避重启、失败熔断、维护模式（`auto on|off`）、优雅停止（stdin 停止命令 + 超时强杀）、启动就绪判定（日志标记 / 端口）、退出诊断 JSON、audit 日志、日志落盘
 - **M2 已落地**：Tauri 2 控制台 `VineNode.exe` —— 托盘（关窗口只隐藏、退出控制台服务继续跑）、服务列表与状态、内置 xterm 终端（增量拉日志 + 输入行发 stdin + 历史命令）、启动/重启/停止/强制结束/停止并挂起、自动重启开关、危险操作确认弹窗、上次退出摘要；WebView2 数据目录放在 `data\webview`，不写 `%LOCALAPPDATA%`
-- **未做**：PTY/ConPTY 终端、配置页（`server.properties` 表单等，M3）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包与自启项管理（M6）、GUI 自动拉起 `vined`
+- **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
+- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁、mods/plugins 开关、RCON 热备份（M3 剩余项）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包与自启项管理（M6）、GUI 自动拉起 `vined`
 
 ## 目录
 
@@ -49,9 +50,12 @@ cd apps\vinenode\ui; npm install; npm run build   # 改了前端要先重建 ui\
 
 - 左侧服务列表，右侧标题区显示状态 / PID / 运行时长 / 端口 / 上次退出摘要。
 - 按钮：启动、重启、停止、强制结束、停止并挂起（停止 + 关自动重启），以及「自动重启」开关。除启动外都弹确认框，强制结束标红。
-- 终端：xterm.js 渲染，每 350ms 按 `seq` 增量拉取输出；底部输入行回车发往服务 stdin，↑/↓ 翻历史，命令同时写入 `logs\audit.log`。
+- 三个标签页：「终端」「配置」「备份」。
+  - 终端：xterm.js 渲染，每 350ms 按 `seq` 增量拉取输出；底部输入行回车发往服务 stdin，↑/↓ 翻历史，命令同时写入 `logs\audit.log`。
+  - 配置：上半部分是 `service.toml` 的常用项（重启策略、启动守护时自启、MC 的 Xms/Xmx），下半部分是按分组排好的 `server.properties`；有改动时底部出现保存栏。缺 `server.properties` 的服务只显示运行设置。
+  - 备份：针对 MC 类服务，备份放在 `data\services\<id>\backups\world-<时间>.zip`；运行中可备份不可恢复。
 - 关窗口只隐藏到托盘（`vined` 和服务不受影响）；托盘左键显示主窗口，右键菜单「显示主窗口 / 退出控制台（服务继续运行）」。
-- 当前是 M2 的第一版：终端只有「看 + 敲」，`配置`、`日志`、`网络`、`备份` 标签页和 PTY 终端还没做。
+- `日志`、`网络` 标签页和 PTY 终端还没做。
 
 ## 使用
 
@@ -68,7 +72,7 @@ vined shutdown               # 停止所有服务并退出守护
 ```
 
 IPC 是命名管道 `\\.\pipe\vinenode`，每行一个 JSON：
-`{"cmd":"status"}`、`{"cmd":"start","id":"mc"}`、`{"cmd":"stop","id":"mc","force":false}`、`{"cmd":"restart","id":"mc"}`、`{"cmd":"send","id":"mc","line":"say hi"}`、`{"cmd":"auto-restart","id":"mc","enabled":false}`、`{"cmd":"logs","id":"mc","lines":50}`、`{"cmd":"shutdown"}`。
+`{"cmd":"status"}`、`{"cmd":"start","id":"mc"}`、`{"cmd":"stop","id":"mc","force":false}`、`{"cmd":"restart","id":"mc"}`、`{"cmd":"send","id":"mc","line":"say hi"}`、`{"cmd":"auto-restart","id":"mc","enabled":false}`、`{"cmd":"logs","id":"mc","lines":50}`、`{"cmd":"props","id":"mc"}`、`{"cmd":"set-props","id":"mc","changes":{"motd":"hi"}}`、`{"cmd":"service-settings","id":"mc"}`、`{"cmd":"set-service-settings","id":"mc","xms":"2G","xmx":"6G","policy":"on-failure","autostart":true}`（字段都可只传一部分）、`{"cmd":"backups","id":"mc"}`、`{"cmd":"backup-create","id":"mc"}`、`{"cmd":"backup-restore","id":"mc","file":"world-20261222-041311.zip"}`、`{"cmd":"backup-delete","id":"mc","file":"..."}`、`{"cmd":"shutdown"}`。
 同一时刻只允许一个 `vined` 实例（第二次启动会因管道已被占用直接退出）。
 
 ## service.toml

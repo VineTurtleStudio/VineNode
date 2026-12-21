@@ -26,6 +26,27 @@ pub enum Request {
         #[serde(default)]
         after: Option<u64>,
     },
+    /// Read server.properties with labels/groups/field kinds.
+    Props { id: String },
+    /// Write changed server.properties keys.
+    SetProps { id: String, changes: std::collections::BTreeMap<String, String> },
+    /// Read service.toml settings shown on the config page.
+    ServiceSettings { id: String },
+    SetServiceSettings {
+        id: String,
+        #[serde(default)]
+        xms: Option<String>,
+        #[serde(default)]
+        xmx: Option<String>,
+        #[serde(default)]
+        policy: Option<String>,
+        #[serde(default)]
+        autostart: Option<bool>,
+    },
+    Backups { id: String },
+    BackupCreate { id: String },
+    BackupRestore { id: String, file: String },
+    BackupDelete { id: String, file: String },
     Shutdown,
 }
 

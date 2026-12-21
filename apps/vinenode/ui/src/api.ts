@@ -45,7 +45,56 @@ export const api = {
       lines: opts.lines ?? 200,
       ...(opts.after !== undefined ? { after: opts.after } : {}),
     }),
+  props: (id: string) => vn({ cmd: 'props', id }),
+  setProps: (id: string, changes: Record<string, string>) => vn({ cmd: 'set-props', id, changes }),
+  settings: (id: string) => vn({ cmd: 'service-settings', id }),
+  setSettings: (id: string, patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean }) =>
+    vn({ cmd: 'set-service-settings', id, ...patch }),
+  backups: (id: string) => vn({ cmd: 'backups', id }),
+  createBackup: (id: string) => vn({ cmd: 'backup-create', id }),
+  restoreBackup: (id: string, file: string) => vn({ cmd: 'backup-restore', id, file }),
+  deleteBackup: (id: string, file: string) => vn({ cmd: 'backup-delete', id, file }),
 };
+
+export type PropFieldKind = { type: 'bool' } | { type: 'int' } | { type: 'str' } | { type: 'enum'; options: string[] };
+
+export type PropEntry = {
+  key: string;
+  value: string;
+  label: string;
+  group: string;
+  kind: PropFieldKind;
+  desc: string;
+  restart: boolean;
+  known: boolean;
+};
+
+export type PropsData = { path: string; groups: string[]; entries: PropEntry[] };
+
+export type SettingsData = {
+  id: string;
+  name: string;
+  kind: string;
+  workdir: string;
+  xms: string | null;
+  xmx: string | null;
+  policy: string;
+  max_failures: number;
+  backoff: number[];
+  port: number | null;
+  startup_pattern: string | null;
+  autostart: boolean;
+};
+
+export type BackupItem = { file: string; bytes: number; modified: string | null };
+export type BackupsData = { dir: string; items: BackupItem[] };
+
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
 
 export const STATUS_LABEL: Record<string, string> = {
   running: '运行中',

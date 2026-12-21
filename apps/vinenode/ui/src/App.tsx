@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, fmtUptime, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
+import ConfigView from './ConfigView';
+import BackupView from './BackupView';
+
+type Tab = 'terminal' | 'config' | 'backup';
 
 type Dialog = {
   title: string;
@@ -15,6 +19,7 @@ export default function App() {
   const [connected, setConnected] = useState<boolean | null>(null);
   const [connError, setConnError] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>('terminal');
   const [notice, setNotice] = useState<string>('');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
@@ -22,40 +27,35 @@ export default function App() {
   const toast = useCallback((msg: string) => {
     setNotice(msg);
     window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 4000);
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 6000);
+  }, []);
+
+  const tick = useCallback(async () => {
+    try {
+      const res = await api.status();
+      if (res.ok && Array.isArray(res.data)) {
+        setServices(res.data as ServiceStatus[]);
+        setConnected(true);
+        setConnError('');
+        setSelectedId((cur) => {
+          if (cur && res.data.some((s: ServiceStatus) => s.id === cur)) return cur;
+          return res.data[0]?.id ?? null;
+        });
+      } else {
+        setConnected(false);
+        setConnError(res.error ?? '未知错误');
+      }
+    } catch (e) {
+      setConnected(false);
+      setConnError(String(e));
+    }
   }, []);
 
   useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const res = await api.status();
-        if (!alive) return;
-        if (res.ok && Array.isArray(res.data)) {
-          setServices(res.data as ServiceStatus[]);
-          setConnected(true);
-          setConnError('');
-          setSelectedId((cur) => {
-            if (cur && res.data.some((s: ServiceStatus) => s.id === cur)) return cur;
-            return res.data[0]?.id ?? null;
-          });
-        } else {
-          setConnected(false);
-          setConnError(res.error ?? '未知错误');
-        }
-      } catch (e) {
-        if (!alive) return;
-        setConnected(false);
-        setConnError(String(e));
-      }
-    };
     void tick();
-    const t = window.setInterval(tick, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-    };
-  }, []);
+    const t = window.setInterval(() => void tick(), 1000);
+    return () => window.clearInterval(t);
+  }, [tick]);
 
   const selected = services.find((s) => s.id === selectedId) ?? null;
 
@@ -190,9 +190,35 @@ export default function App() {
                 )}
               </section>
 
-              <section className="console">
-                <TerminalView serviceId={selected.id} running={selected.pid != null} onNotice={toast} />
-              </section>
+              <nav className="tabs">
+                {(
+                  [
+                    ['terminal', '终端'],
+                    ['config', '配置'],
+                    ['backup', '备份'],
+                  ] as [Tab, string][]
+                ).map(([k, label]) => (
+                  <button key={k} className={`tab ${tab === k ? 'active' : ''}`} onClick={() => setTab(k)}>
+                    {label}
+                  </button>
+                ))}
+              </nav>
+
+              {tab === 'terminal' && (
+                <section className="console">
+                  <TerminalView serviceId={selected.id} running={selected.pid != null} onNotice={toast} />
+                </section>
+              )}
+              {tab === 'config' && (
+                <section className="page-wrap">
+                  <ConfigView key={selected.id} service={selected} onNotice={toast} onChanged={() => void tick()} />
+                </section>
+              )}
+              {tab === 'backup' && (
+                <section className="page-wrap">
+                  <BackupView key={selected.id} service={selected} onNotice={toast} ask={setDialog} />
+                </section>
+              )}
             </>
           )}
         </main>

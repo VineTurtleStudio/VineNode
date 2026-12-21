@@ -1,0 +1,346 @@
+//! Config page + world backups for a single service.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use vinenode_core::schema::{self, FieldKind};
+use vinenode_core::{PropertiesFile, RestartPolicy, ServiceConfig};
+
+// ---------- server.properties ----------
+
+pub fn props_path(cfg: &ServiceConfig) -> PathBuf {
+    Path::new(&cfg.workdir).join("server.properties")
+}
+
+pub fn read_props(cfg: &ServiceConfig) -> Result<Value, String> {
+    let path = props_path(cfg);
+    let file = PropertiesFile::read(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut entries = Vec::new();
+    for (k, v) in file.pairs() {
+        match schema::meta_for(&k) {
+            Some(m) => entries.push(json!({
+                "key": k, "value": v, "label": m.label, "group": m.group, "kind": m.kind,
+                "desc": m.desc, "restart": m.restart, "known": true
+            })),
+            None => entries.push(json!({
+                "key": k, "value": v, "label": k, "group": "其他", "kind": {"type": "str"},
+                "desc": "", "restart": false, "known": false
+            })),
+        }
+    }
+    Ok(json!({
+        "path": path.display().to_string(),
+        "groups": schema::group_order(),
+        "entries": entries
+    }))
+}
+
+fn validate_value(key: &str, value: &str) -> Result<(), String> {
+    if value.contains('\n') || value.contains('\r') {
+        return Err(format!("{key}: 值不能包含换行"));
+    }
+    if let Some(meta) = schema::meta_for(key) {
+        match &meta.kind {
+            FieldKind::Bool => {
+                if value != "true" && value != "false" {
+                    return Err(format!("{} 只能是 true / false", meta.label));
+                }
+            }
+            FieldKind::Int => {
+                if value.trim().parse::<i64>().is_err() {
+                    return Err(format!("{} 必须是整数", meta.label));
+                }
+            }
+            FieldKind::Enum(opts) => {
+                if !opts.iter().any(|o| *o == value) {
+                    return Err(format!("{} 只能取 {}", meta.label, opts.join(" / ")));
+                }
+            }
+            FieldKind::Str => {}
+        }
+    }
+    Ok(())
+}
+
+/// Apply `changes` to `server.properties`. Only changed keys are written; a backup is made first.
+pub fn write_props(cfg: &ServiceConfig, changes: &BTreeMap<String, String>) -> Result<Value, String> {
+    let path = props_path(cfg);
+    let mut file = PropertiesFile::read(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut applied = Vec::new();
+    for (k, v) in changes {
+        if k.trim().is_empty() || k.contains('=') || k.contains('\n') || k.contains('\r') {
+            return Err(format!("非法键名：{k:?}"));
+        }
+        validate_value(k, v)?;
+        if file.get(k).as_deref() != Some(v.as_str()) {
+            file.set(k, v);
+            applied.push(k.clone());
+        }
+    }
+    let backup = file.save().map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(json!({
+        "applied": applied,
+        "backup": backup.map(|p| p.display().to_string())
+    }))
+}
+
+// ---------- service.toml settings (JVM memory / restart policy / autostart) ----------
+
+fn parse_mb(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (num, mult) = match t.chars().last()? {
+        'g' | 'G' => (&t[..t.len() - 1], 1024),
+        'm' | 'M' => (&t[..t.len() - 1], 1),
+        _ => (t, 1),
+    };
+    let n: u64 = num.parse().ok()?;
+    Some(n * mult)
+}
+
+pub fn read_settings(cfg: &ServiceConfig) -> Value {
+    json!({
+        "id": cfg.id,
+        "name": cfg.name,
+        "kind": cfg.kind.as_str(),
+        "workdir": cfg.workdir,
+        "xms": cfg.launch.xms,
+        "xmx": cfg.launch.xmx,
+        "policy": cfg.restart.policy,
+        "max_failures": cfg.restart.max_failures,
+        "backoff": cfg.restart.backoff,
+        "port": cfg.health.port,
+        "startup_pattern": cfg.health.startup_pattern,
+        "autostart": cfg.autostart.enabled,
+        "log_file": "",
+    })
+}
+
+pub fn service_toml_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("services").join(id).join("service.toml")
+}
+
+/// Update a subset of service.toml in place (keeps comments/layout via toml_edit) and
+/// return the new values so the caller can mirror them into the live config.
+pub fn write_settings(
+    data_dir: &Path,
+    cfg: &ServiceConfig,
+    xms: Option<String>,
+    xmx: Option<String>,
+    policy: Option<String>,
+    autostart: Option<bool>,
+) -> Result<Value, String> {
+    let path = service_toml_path(data_dir, &cfg.id);
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|e| format!("解析 service.toml 失败: {e}"))?;
+
+    if let Some(v) = &xms {
+        if parse_mb(v).is_none() {
+            return Err("Xms 格式应为 512M / 2G 这类写法".into());
+        }
+    }
+    if let Some(v) = &xmx {
+        if parse_mb(v).is_none() {
+            return Err("Xmx 格式应为 512M / 2G 这类写法".into());
+        }
+    }
+    let new_xms = xms.clone().or_else(|| cfg.launch.xms.clone());
+    let new_xmx = xmx.clone().or_else(|| cfg.launch.xmx.clone());
+    if let (Some(a), Some(b)) = (new_xms.as_deref().and_then(parse_mb), new_xmx.as_deref().and_then(parse_mb)) {
+        if a > b {
+            return Err("Xms 不能大于 Xmx".into());
+        }
+    }
+
+    if xms.is_some() || xmx.is_some() {
+        let launch = doc
+            .as_table_mut()
+            .entry("launch")
+            .or_insert(toml_edit::table())
+            .as_table_mut()
+            .ok_or("service.toml 的 launch 不是表")?;
+        if let Some(v) = &xms {
+            launch["xms"] = toml_edit::value(v.clone());
+        }
+        if let Some(v) = &xmx {
+            launch["xmx"] = toml_edit::value(v.clone());
+        }
+    }
+
+    if let Some(p) = &policy {
+        if !matches!(p.as_str(), "always" | "on-failure" | "never") {
+            return Err("重启策略只能是 always / on-failure / never".into());
+        }
+        let restart = doc
+            .as_table_mut()
+            .entry("restart")
+            .or_insert(toml_edit::table())
+            .as_table_mut()
+            .ok_or("service.toml 的 restart 不是表")?;
+        restart["policy"] = toml_edit::value(p.clone());
+    }
+
+    if let Some(a) = autostart {
+        let auto = doc
+            .as_table_mut()
+            .entry("autostart")
+            .or_insert(toml_edit::table())
+            .as_table_mut()
+            .ok_or("service.toml 的 autostart 不是表")?;
+        auto["enabled"] = toml_edit::value(a);
+    }
+
+    std::fs::write(&path, doc.to_string()).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(json!({
+        "xms": new_xms,
+        "xmx": new_xmx,
+        "policy": policy.map(|p| p.to_string()).unwrap_or_else(|| match cfg.restart.policy { RestartPolicy::Always => "always".into(), RestartPolicy::OnFailure => "on-failure".into(), RestartPolicy::Never => "never".into() }),
+        "autostart": autostart.unwrap_or(cfg.autostart.enabled),
+    }))
+}
+
+// ---------- world backups ----------
+
+pub fn backup_dir(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("services").join(id).join("backups")
+}
+
+pub fn list_backups(data_dir: &Path, id: &str) -> Value {
+    let dir = backup_dir(data_dir, id);
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("zip") {
+                continue;
+            }
+            let md = e.metadata().ok();
+            items.push(json!({
+                "file": e.file_name().to_string_lossy(),
+                "bytes": md.as_ref().map(|m| m.len()).unwrap_or(0),
+                "modified": md.and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339()),
+            }));
+        }
+    }
+    items.sort_by(|a, b| b["file"].as_str().cmp(&a["file"].as_str()));
+    json!({ "dir": dir.display().to_string(), "items": items })
+}
+
+fn world_dir(cfg: &ServiceConfig) -> PathBuf {
+    let name = PropertiesFile::read(&props_path(cfg))
+        .ok()
+        .and_then(|f| f.get("level-name"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "world".into());
+    Path::new(&cfg.workdir).join(name.trim())
+}
+
+fn add_tree(zip: &mut zip::ZipWriter<std::fs::File>, root: &Path, dir: &Path, files: &mut u64) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读取 {} 失败: {e}", dir.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            add_tree(zip, root, &p, files).ok();
+        } else {
+            // session.lock is held by a running server; harmless to skip
+            if name == "session.lock" {
+                continue;
+            }
+            let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(rel, opts).map_err(|e| format!("压缩 {name} 失败: {e}"))?;
+            let mut f = std::fs::File::open(&p).map_err(|e| format!("打开 {name} 失败: {e}"))?;
+            std::io::copy(&mut f, zip).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+            *files += 1;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_backup(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, String> {
+    let world = world_dir(cfg);
+    if !world.is_dir() {
+        return Err(format!("世界目录不存在：{}", world.display()));
+    }
+    let dir = backup_dir(data_dir, &cfg.id);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let file_name = format!("world-{stamp}.zip");
+    let path = dir.join(&file_name);
+    let out = std::fs::File::create(&path).map_err(|e| format!("创建 {} 失败: {e}", path.display()))?;
+    let mut zip = zip::ZipWriter::new(out);
+    let mut files = 0u64;
+    add_tree(&mut zip, &world, &world, &mut files)?;
+    zip.finish().map_err(|e| format!("完成压缩失败: {e}"))?;
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({ "file": file_name, "bytes": bytes, "files": files }))
+}
+
+pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Result<Value, String> {
+    if file.contains('/') || file.contains('\\') || file.contains("..") || !file.ends_with(".zip") {
+        return Err("备份文件名不合法".into());
+    }
+    let dir = backup_dir(data_dir, &cfg.id);
+    let src = dir.join(file);
+    if !src.is_file() {
+        return Err(format!("备份不存在：{file}"));
+    }
+    let workdir = Path::new(&cfg.workdir);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let tmp = workdir.join(format!(".vn-restore-{stamp}"));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&src).map_err(|e| e.to_string())?).map_err(|e| format!("打开备份失败: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("读取备份失败: {e}"))?;
+        let name = entry.enclosed_name().map(|p| p.to_path_buf()).ok_or("备份内含有非法路径")?;
+        let dest = tmp.join(&name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let _ = out.flush();
+        }
+    }
+    let world = world_dir(cfg);
+    let mut moved_to = None;
+    if world.exists() {
+        let old = world.with_file_name(format!(
+            "{}.before-restore-{stamp}",
+            world.file_name().and_then(|n| n.to_str()).unwrap_or("world")
+        ));
+        std::fs::rename(&world, &old).map_err(|e| format!("移走现有世界失败: {e}"))?;
+        moved_to = Some(old);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &world) {
+        // try to put the old world back
+        if let Some(old) = &moved_to {
+            let _ = std::fs::rename(old, &world);
+        }
+        return Err(format!("替换世界目录失败: {e}"));
+    }
+    Ok(json!({
+        "restored": file,
+        "world": world.display().to_string(),
+        "previous_world": moved_to.map(|p| p.display().to_string())
+    }))
+}
+
+pub fn delete_backup(data_dir: &Path, id: &str, file: &str) -> Result<Value, String> {
+    if file.contains('/') || file.contains('\\') || file.contains("..") || !file.ends_with(".zip") {
+        return Err("备份文件名不合法".into());
+    }
+    let path = backup_dir(data_dir, id).join(file);
+    if !path.is_file() {
+        return Err(format!("备份不存在：{file}"));
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("删除失败: {e}"))?;
+    Ok(json!({ "deleted": file }))
+}

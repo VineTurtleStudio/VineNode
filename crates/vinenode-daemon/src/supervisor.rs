@@ -280,7 +280,8 @@ async fn launch(
             } else if p.exists() {
                 p
             } else {
-                joined
+                // 不在工作目录里，就按原样交给系统从 PATH 里找（cmd.exe、node 等）
+                p
             }
         }
     };
@@ -341,7 +342,7 @@ async fn port_open(port: u16) -> bool {
 }
 
 async fn run_service(
-    cfg: ServiceConfig,
+    _initial_cfg: ServiceConfig,
     mut rx: mpsc::Receiver<Ctrl>,
     shared: Shared,
     data_dir: PathBuf,
@@ -358,6 +359,8 @@ async fn run_service(
     let mut running_since: Option<Instant> = None;
 
     loop {
+        // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
+        let cfg: ServiceConfig = shared.lock().unwrap().cfg.clone();
         let now = Instant::now();
         let mut next = now + Duration::from_secs(1);
         for t in [stop_deadline, restart_at, start_deadline].into_iter().flatten() {

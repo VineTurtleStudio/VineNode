@@ -45,6 +45,10 @@ impl Daemon {
         self.services.iter().find(|s| s.shared.lock().unwrap().cfg.id == id)
     }
 
+    fn cfg_of(&self, id: &str) -> Option<vinenode_core::ServiceConfig> {
+        self.find(id).map(|h| h.shared.lock().unwrap().cfg.clone())
+    }
+
     async fn ctrl(&self, id: &str, make: impl FnOnce(tokio::sync::oneshot::Sender<Result<(), String>>) -> Ctrl) -> Result<(), String> {
         let h = self.find(id).ok_or_else(|| format!("unknown service '{id}'"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -84,6 +88,93 @@ impl Daemon {
                     None => Response::ok(json!({"id": id, "lines": h.tail(lines), "next": h.last_seq()})),
                 },
                 None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::Props { id } => match self.cfg_of(&id) {
+                Some(cfg) => match crate::config::read_props(&cfg) {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err(e),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::SetProps { id, changes } => match self.cfg_of(&id) {
+                Some(cfg) => match crate::config::write_props(&cfg, &changes) {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("server.properties updated: {:?}", v.get("applied")));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::ServiceSettings { id } => match self.cfg_of(&id) {
+                Some(cfg) => Response::ok(crate::config::read_settings(&cfg)),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::SetServiceSettings { id, xms, xmx, policy, autostart } => match self.find(&id) {
+                Some(h) => {
+                    let cfg = h.shared.lock().unwrap().cfg.clone();
+                    match crate::config::write_settings(&self.data_dir, &cfg, xms, xmx, policy, autostart) {
+                        Ok(v) => {
+                            // mirror into the live config so the next launch/restart uses it
+                            let mut s = h.shared.lock().unwrap();
+                            if let Some(x) = &v["xms"].as_str() {
+                                s.cfg.launch.xms = Some(x.to_string());
+                            }
+                            if let Some(x) = &v["xmx"].as_str() {
+                                s.cfg.launch.xmx = Some(x.to_string());
+                            }
+                            if let Some(p) = v["policy"].as_str() {
+                                s.cfg.restart.policy = match p {
+                                    "always" => vinenode_core::RestartPolicy::Always,
+                                    "never" => vinenode_core::RestartPolicy::Never,
+                                    _ => vinenode_core::RestartPolicy::OnFailure,
+                                };
+                            }
+                            if let Some(a) = v["autostart"].as_bool() {
+                                s.cfg.autostart.enabled = a;
+                            }
+                            audit(&self.data_dir, &id, &format!("service settings updated: {v}"));
+                            drop(s);
+                            Response::ok(v)
+                        }
+                        Err(e) => Response::err(e),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::Backups { id } => match self.cfg_of(&id) {
+                Some(_) => Response::ok(crate::config::list_backups(&self.data_dir, &id)),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::BackupCreate { id } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    let data_dir = self.data_dir.clone();
+                    match tokio::task::spawn_blocking(move || crate::config::create_backup(&data_dir, &cfg)).await {
+                        Ok(Ok(v)) => Response::ok(v),
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("backup task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::BackupRestore { id, file } => match self.find(&id) {
+                Some(h) => {
+                    if h.is_running() {
+                        return Response::err("请先停止服务再恢复备份");
+                    }
+                    let cfg = h.shared.lock().unwrap().cfg.clone();
+                    let data_dir = self.data_dir.clone();
+                    match tokio::task::spawn_blocking(move || crate::config::restore_backup(&data_dir, &cfg, &file)).await {
+                        Ok(Ok(v)) => Response::ok(v),
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("restore task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::BackupDelete { id, file } => match crate::config::delete_backup(&self.data_dir, &id, &file) {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e),
             },
             Request::Shutdown => {
                 for s in &self.services {

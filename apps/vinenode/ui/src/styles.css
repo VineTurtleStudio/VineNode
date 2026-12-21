@@ -420,3 +420,267 @@ body {
   justify-content: flex-end;
   gap: 8px;
 }
+/* ---- tabs / pages ---- */
+.tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tab {
+  padding: 7px 16px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab.active {
+  color: var(--text);
+  border-bottom-color: var(--green);
+}
+
+.page-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.card h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.card h3 .path {
+  font-weight: 400;
+  user-select: text;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px 18px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field > label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.readonly {
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  user-select: text;
+  word-break: break-all;
+}
+
+.mono {
+  font-family: Consolas, monospace;
+  font-size: 12px;
+}
+
+.card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.card-foot.sticky {
+  position: sticky;
+  bottom: -12px;
+  background: var(--panel);
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--line);
+}
+
+.dirty {
+  color: var(--amber);
+  font-size: 12px;
+  margin-right: auto;
+}
+
+.warn-box {
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: var(--amber);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  margin-bottom: 8px;
+  user-select: text;
+}
+
+.prop-group {
+  margin-top: 12px;
+}
+
+.prop-group-title {
+  font-size: 12px;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  padding: 4px 0 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+
+.prop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 0;
+  border-bottom: 1px dashed rgba(36, 50, 79, 0.6);
+}
+
+.prop-meta {
+  min-width: 0;
+}
+
+.prop-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.prop-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: text;
+}
+
+.prop-key code {
+  font-family: Consolas, monospace;
+  color: #7c93b5;
+}
+
+.tag {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(251, 191, 36, 0.15);
+  color: var(--amber);
+}
+
+.tag-dirty {
+  background: rgba(52, 211, 153, 0.15);
+  color: var(--green);
+}
+
+.prop-ctrl {
+  flex: none;
+  width: 230px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.prop-ctrl select,
+.prop-ctrl input.txt,
+.prop-ctrl input.num,
+.field select,
+.field input.txt {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 8px;
+  outline: none;
+  user-select: text;
+}
+
+.prop-ctrl input.num {
+  width: 120px;
+  text-align: right;
+}
+
+.prop-ctrl select:focus,
+.prop-ctrl input:focus,
+.field input:focus,
+.field select:focus {
+  border-color: var(--accent);
+}
+
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.btn.small {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.tbl th,
+.tbl td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--line);
+  user-select: text;
+}
+
+.tbl th {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.tbl td .btn + .btn {
+  margin-left: 6px;
+}

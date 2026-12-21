@@ -39,13 +39,28 @@ pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
         .first_pipe_instance(true)
         .create(PIPE_NAME)
         .map_err(|e| format!("another vined instance is already listening on {PIPE_NAME}: {e}"))?;
+    // 预建几个待连接实例，避免多个客户端同时打开管道时撞上 ERROR_PIPE_BUSY(231)
+    let mut spare: Vec<NamedPipeServer> = Vec::new();
+    for _ in 0..3 {
+        spare.push(
+            ServerOptions::new()
+                .create(PIPE_NAME)
+                .map_err(|e| format!("pipe create failed: {e}"))?,
+        );
+    }
     loop {
         server.connect().await.map_err(|e| format!("pipe connect failed: {e}"))?;
         let conn = server;
-        // create the next instance before handing this one to a task
-        server = ServerOptions::new()
-            .create(PIPE_NAME)
-            .map_err(|e| format!("pipe create failed: {e}"))?;
+        // 立刻补上一个新的待连接实例，再把这一个交给任务
+        server = match spare.pop() {
+            Some(s) => s,
+            None => ServerOptions::new()
+                .create(PIPE_NAME)
+                .map_err(|e| format!("pipe create failed: {e}"))?,
+        };
+        if let Ok(extra) = ServerOptions::new().create(PIPE_NAME) {
+            spare.push(extra);
+        }
         let d = daemon.clone();
         tokio::spawn(async move {
             serve_conn(conn, d).await;
@@ -54,9 +69,29 @@ pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
 }
 
 pub async fn call(req: &Request) -> Result<Response, String> {
-    let mut client = ClientOptions::new()
-        .open(PIPE_NAME)
-        .map_err(|e| format!("cannot reach vined on {PIPE_NAME} (is the daemon running?): {e}"))?;
+    let mut client = {
+        let mut last = String::new();
+        let mut ok = None;
+        // 所有实例都在忙时短暂重试，而不是直接报错
+        for _ in 0..60 {
+            match ClientOptions::new().open(PIPE_NAME) {
+                Ok(c) => {
+                    ok = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    last = e.to_string();
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot reach vined on {PIPE_NAME} (is the daemon running?): {e}"
+                    ));
+                }
+            }
+        }
+        ok.ok_or_else(|| format!("cannot reach vined on {PIPE_NAME}: {last}"))?
+    };
     let mut out = serde_json::to_string(req).map_err(|e| e.to_string())?;
     out.push('\n');
     client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;

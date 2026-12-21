@@ -25,6 +25,24 @@ impl PropertiesFile {
         Ok(Self { path: path.to_path_buf(), lines })
     }
 
+    /// All `key=value` pairs in file order (comments skipped, first occurrence wins per key).
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in &self.lines {
+            let t = line.trim_start();
+            if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim().to_string();
+                if !key.is_empty() && !out.iter().any(|(ek, _)| ek == &key) {
+                    out.push((key, v.to_string()));
+                }
+            }
+        }
+        out
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         let prefix = format!("{key}=");
         for line in self.lines.iter().rev() {
