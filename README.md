@@ -150,6 +150,7 @@ trigger = "logon"
 
 - 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；日志按字节读取，UTF-8 解码失败的行回退 GBK（Arclight/NeoForge 在中文 Windows 下会输出 GBK），不会因编码问题断流。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
 - `vined shutdown` 走优雅退出：对每个服务发送 `stop_command`（MC 为 `stop`）并等待进程自行退出，超过 `stop_timeout_secs` 才强杀，全部处理完再回复并退出，因此 MC 会正常存档。
+- **现阶段别在控制台点「启动」**：线上三个服务由旧守护跑着，VineNode 看到的是「已停止」。当前部署的 `vined.exe` 还是 0.2.0，没有端口占用保护，误点会起第二个实例抢端口。等 `staged\vined-0.2.1.exe` 换上（带端口保护）之后就安全了。
 - **启动前查端口**：服务配了 `health.port` 时，若该端口已被占用，`vined` 直接拒绝启动并说明原因（`netstat -ano | findstr :端口` 查占用方）。旧守护或手工启动的实例还在跑时，不会再多起一个去抢端口。
 - **内存读数**：`status` 带 `mem_bytes`（工作集），服务页顶部的「常驻内存」就是它，用来判断 MC 是否逼近 `Xmx`。
 - 旧守护已恢复在岗：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 与启动目录快捷方式都在用，`retired\` 里的 XML 只是备份；VineNode 自身不登录自启（详见上一节）。旧脚本不要手工执行，会绕开守护造成端口冲突。
