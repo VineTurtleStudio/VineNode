@@ -12,8 +12,14 @@
 - **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
 - **M4 已落地**：`网络` 页 —— 玩家连接地址卡片（一键复制）、Cloudflare zone 与 DNS 记录表（可筛选）、SRV 记录与期望值比对、樱花穿透三段探测（frpc 进程 / 隧道远端节点可达 / 本地端口监听）、DDNS 公网 IP 对比与手动同步（更新或新建 A 记录，仅在点击时执行）、主域名 HTTP 可达性；下方可折叠编辑 `data\network.toml`（首次启动自动从旧 `ddns\config.json` 导入 Zone ID 与 Token，密钥只留在本机）
 - **M5 已落地**：动态增删服务（`register_service` / `remove-service`，移除只删定义、保留非空备份）、`＋ 新建服务` 向导 —— Minecraft 从零安装（原版 / Paper / Fabric / Arclight，版本清单 900+ 版本按正式版/快照筛选，加载器可用性实时查询，Java 运行时探测与 Temurin 镜像下载，EULA、`server.properties`、`service.toml` 全自动生成，安装后可直接启动）、登记已有 VineChat / FileBridge 目录、登记任意自定义进程；进度条 + 步骤 + 实时日志，任务在后台运行；`VineNode.exe` 启动时若 `vined` 未运行会自动拉起同目录的 `vined.exe daemon`
-- **M6 已落地**：release 双 exe 绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，登录后自启计划任务 `VineNode-Daemon`，旧守护脚本与任务归档到 `retired\`，现役 MC / VineChat / FileBridge 由 VineNode 托管
-- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁表单、mods/plugins 开关、RCON 热备份、孤儿进程认领（`owned.json`）、插件安装器、导入已有整合包
+- **M6 部分回退（0.2.1）**：release 双 exe 已绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，但**生产自启仍由旧机制负责**：登录自启任务 `VineNode-Daemon` 已注销，三个服务的 `[autostart] enabled` 全部改为 `false`。原因是那几台服务是长期在跑的，VineNode 目前只作为本机测试控制台，避免和旧守护抢同一个端口、把在跑的服务打断
+- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁表单、mods/plugins 开关、RCON 热备份、托管外部已启动进程（孤儿认领 `owned.json`）、插件安装器、导入已有整合包
+
+## 与旧守护的关系（重要）
+
+- 本机生产用的自启与保活仍在旧机制上：计划任务 `GrapeLeaf-MC-Watchdog`（`wscript` → `MinecraftServer\scripts\watchdog-start.vbs`）、`VineTurtle-FileBridge`（`wscript` → `FileBridge\start-hidden.vbs`），外加启动目录里的 `GrapeLeaf-MC-Watchdog.lnk` 兜底。这三个都已恢复，没有注销。
+- VineNode **不再**在登录时启动（`VineNode-Daemon` 已注销），服务定义里的 `enabled = false`，所以手动打开 `VineNode.exe` 也不会把已经在跑的服务再拉一遍。
+- 想由 VineNode 接管某个服务时，先停掉旧守护对应的启动方式，再把 `service.toml` 的 `enabled` 改成 `true`；两套东西同时开只会抢端口。
 
 ## 目录
 
@@ -144,5 +150,8 @@ trigger = "logon"
 
 - 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；日志按字节读取，UTF-8 解码失败的行回退 GBK（Arclight/NeoForge 在中文 Windows 下会输出 GBK），不会因编码问题断流。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
 - `vined shutdown` 走优雅退出：对每个服务发送 `stop_command`（MC 为 `stop`）并等待进程自行退出，超过 `stop_timeout_secs` 才强杀，全部处理完再回复并退出，因此 MC 会正常存档。
-- 旧守护已退役：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 已注销，其 XML 与启动目录快捷方式归档在 `retired\`；旧脚本 `MinecraftServer\start.bat`、`VineChat\run-server.ps1`、`FileBridge\start-hidden.vbs` 仅留档，不要再手工执行，否则会绕开守护造成端口冲突。登录自启由计划任务 `VineNode-Daemon` 负责，桌面快捷方式 `VineNode.lnk` 只打开控制台。
+- **启动前查端口**：服务配了 `health.port` 时，若该端口已被占用，`vined` 直接拒绝启动并说明原因（`netstat -ano | findstr :端口` 查占用方）。旧守护或手工启动的实例还在跑时，不会再多起一个去抢端口。
+- **内存读数**：`status` 带 `mem_bytes`（工作集），服务页顶部的「常驻内存」就是它，用来判断 MC 是否逼近 `Xmx`。
+- 旧守护已恢复在岗：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 与启动目录快捷方式都在用，`retired\` 里的 XML 只是备份；VineNode 自身不登录自启（详见上一节）。旧脚本不要手工执行，会绕开守护造成端口冲突。
+- `VINENODE_PIPE` 可覆盖 IPC 管道名（默认 `\\.\pipe\vinenode`），配合 `VINENODE_DATA` 用来跑隔离的测试实例，不影响线上守护。
 - `terminal = "pty"` 字段已保留，ConPTY 还没接。

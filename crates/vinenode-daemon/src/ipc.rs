@@ -1,7 +1,7 @@
 //! Named-pipe transport (server side lives with the daemon, client side is used by `vined <cmd>`).
 
 use crate::daemon::Daemon;
-use crate::protocol::{Request, Response, PIPE_NAME};
+use crate::protocol::{pipe_name, Request, Response};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
@@ -35,10 +35,11 @@ async fn serve_conn(pipe: NamedPipeServer, daemon: Arc<Daemon>) {
 
 /// Bind the pipe (fails if another daemon owns it) and serve until `shutdown` fires.
 pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
+    let pipe = pipe_name();
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
-        .create(PIPE_NAME)
-        .map_err(|e| format!("another vined instance is already listening on {PIPE_NAME}: {e}"))?;
+        .create(&pipe)
+        .map_err(|e| format!("another vined instance is already listening on {pipe}: {e}"))?;
     loop {
         server.connect().await.map_err(|e| format!("pipe connect failed: {e}"))?;
         let conn = server;
@@ -46,7 +47,7 @@ pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
         // (extra instances must NOT be pre-created: clients may connect to an idle one and hang;
         //  concurrent clients are handled by the retry loop in `call`)
         server = ServerOptions::new()
-            .create(PIPE_NAME)
+            .create(&pipe)
             .map_err(|e| format!("pipe create failed: {e}"))?;
         let d = daemon.clone();
         tokio::spawn(async move {
@@ -56,12 +57,13 @@ pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
 }
 
 pub async fn call(req: &Request) -> Result<Response, String> {
+    let pipe = pipe_name();
     let mut client = {
         let mut last = String::new();
         let mut ok = None;
         // 所有实例都在忙时短暂重试，而不是直接报错
         for _ in 0..60 {
-            match ClientOptions::new().open(PIPE_NAME) {
+            match ClientOptions::new().open(&pipe) {
                 Ok(c) => {
                     ok = Some(c);
                     break;
@@ -72,12 +74,12 @@ pub async fn call(req: &Request) -> Result<Response, String> {
                 }
                 Err(e) => {
                     return Err(format!(
-                        "cannot reach vined on {PIPE_NAME} (is the daemon running?): {e}"
+                        "cannot reach vined on {pipe} (is the daemon running?): {e}"
                     ));
                 }
             }
         }
-        ok.ok_or_else(|| format!("cannot reach vined on {PIPE_NAME}: {last}"))?
+        ok.ok_or_else(|| format!("cannot reach vined on {pipe}: {last}"))?
     };
     let mut out = serde_json::to_string(req).map_err(|e| e.to_string())?;
     out.push('\n');

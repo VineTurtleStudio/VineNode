@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, fmtUptime, ServiceStatus, STATUS_LABEL } from './api';
+import { api, fmtBytes, fmtUptime, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
@@ -130,7 +130,10 @@ export default function App() {
 
       <div className="body">
         <aside className="sidebar">
-          <div className="sidebar-title">服务</div>
+          <div className="sidebar-title">
+            服务
+            <span className="count">{services.length}</span>
+          </div>
           {services.length === 0 && <div className="empty">还没有服务。点顶部的「＋ 新建服务」从零安装一个，或把现成的服务端目录登记进来。</div>}
           {services.map((s) => (
             <button
@@ -146,9 +149,10 @@ export default function App() {
                 <span className="svc-name">{s.name}</span>
                 <span className="svc-sub">
                   {STATUS_LABEL[s.status] ?? s.status}
-                  {s.pid != null ? ` · PID ${s.pid}` : ''}
+                  {s.pid != null ? ` · ${s.pid}` : ''}
                 </span>
               </span>
+              {s.uptime_secs != null && s.status === 'running' && <span className="svc-up">{fmtUptime(s.uptime_secs)}</span>}
             </button>
           ))}
         </aside>
@@ -180,14 +184,12 @@ export default function App() {
             <>
               <section className="svc-head">
                 <div className="svc-title">
-                  <h1>{selected.name}</h1>
-                  <span className={`pill st-${selected.status}`}>{STATUS_LABEL[selected.status] ?? selected.status}</span>
-                  <span className="meta">{selected.kind}</span>
-                  <span className="meta">PID {selected.pid ?? '—'}</span>
-                  <span className="meta">运行 {fmtUptime(selected.uptime_secs)}</span>
-                  {selected.port != null && <span className="meta">端口 {selected.port}</span>}
-                </div>
-                <div className="svc-actions">
+                  <div className="svc-ident">
+                    <h1>{selected.name}</h1>
+                    <span className={`pill st-${selected.status}`}>{STATUS_LABEL[selected.status] ?? selected.status}</span>
+                    <span className="kind-tag">{kindLabel(selected.kind)}</span>
+                  </div>
+                  <div className="svc-actions">
                   <button className="btn primary" disabled={selected.status !== 'stopped' && selected.status !== 'crashed'} onClick={() => void run(api.start(selected.id))}>
                     启动
                   </button>
@@ -224,6 +226,13 @@ export default function App() {
                     <span>自动重启</span>
                   </label>
                 </div>
+                </div>
+                <div className="stat-strip">
+                  <Stat label="运行时长" value={selected.pid != null ? fmtUptime(selected.uptime_secs) : '—'} />
+                  <Stat label="常驻内存" value={selected.mem_bytes != null ? fmtBytes(selected.mem_bytes) : '—'} />
+                  <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
+                  <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
+                </div>
                 {selected.last_exit && (
                   <div className="exit-info">
                     上次退出：<b>{exitKindLabel(selected.last_exit.kind)}</b>，退出码 {selected.last_exit.code ?? '—'}，运行 {fmtUptime(selected.last_exit.uptime_secs)}
@@ -249,7 +258,7 @@ export default function App() {
 
               {tab === 'terminal' && (
                 <section className="console">
-                  <TerminalView serviceId={selected.id} running={selected.pid != null} onNotice={toast} />
+                  <TerminalView serviceId={selected.id} kind={selected.kind} running={selected.pid != null} onNotice={toast} />
                 </section>
               )}
               {tab === 'config' && (
@@ -304,6 +313,26 @@ export default function App() {
       )}
     </div>
   );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="stat">
+      <span className="stat-label">{label}</span>
+      <span className="stat-value">{value}</span>
+    </div>
+  );
+}
+
+function kindLabel(kind: string): string {
+  switch (kind) {
+    case 'mc-java':
+      return 'Minecraft';
+    case 'process':
+      return '可执行进程';
+    default:
+      return kind;
+  }
 }
 
 function exitKindLabel(kind: string): string {

@@ -6,9 +6,21 @@ import { api, LogLine } from './api';
 
 type Props = {
   serviceId: string;
+  kind: string;
   running: boolean;
   onNotice: (msg: string) => void;
 };
+
+/** Minecraft 常用指令，省得每次手敲；都是纯文本进 stdin，和手打完全等价。 */
+const MC_QUICK: { label: string; line: string; hint: string }[] = [
+  { label: '玩家列表', line: 'list', hint: '列出在线玩家与延迟' },
+  { label: '保存世界', line: 'save-all flush', hint: '立即写盘，备份前建议先执行' },
+  { label: '关闭自动保存', line: 'save-off', hint: '做冷备份时临时关闭' },
+  { label: '打开自动保存', line: 'save-on', hint: '备份完成后记得打开' },
+  { label: 'TPS', line: 'tps', hint: 'Arclight / Paper 才有这个命令' },
+  { label: '白名单开', line: 'whitelist on', hint: '只允许白名单内玩家进入' },
+  { label: '白名单关', line: 'whitelist off', hint: '允许任意正版玩家进入' },
+];
 
 function paint(text: string): string {
   // xterm renders ANSI; tint stderr / echoed input / lifecycle markers.
@@ -18,7 +30,7 @@ function paint(text: string): string {
   return text;
 }
 
-export default function TerminalView({ serviceId, running, onNotice }: Props) {
+export default function TerminalView({ serviceId, kind, running, onNotice }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<string[]>([]);
@@ -129,8 +141,29 @@ export default function TerminalView({ serviceId, running, onNotice }: Props) {
     }
   };
 
+  const sendLine = async (line: string) => {
+    const res = await api.send(serviceId, line);
+    if (!res.ok) onNotice(res.error ?? `发送「${line}」失败`);
+  };
+
   return (
     <div className="terminal-wrap">
+      {kind === 'mc-java' && (
+        <div className="quick-bar">
+          <span className="quick-label">快捷指令</span>
+          {MC_QUICK.map((q) => (
+            <button
+              key={q.line}
+              className="chip"
+              title={running ? q.hint : '服务未运行，启动后可用'}
+              disabled={!running}
+              onClick={() => void sendLine(q.line)}
+            >
+              {q.label}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="terminal-host" ref={hostRef} onClick={() => inputRef.current?.focus()} />
       <div className="terminal-input">
         <span className="prompt">›</span>

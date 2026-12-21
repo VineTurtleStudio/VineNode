@@ -21,6 +21,7 @@ export type ServiceStatus = {
   last_exit: ExitInfo | null;
   log_file: string;
   port: number | null;
+  mem_bytes: number | null;
 };
 
 export type LogLine = { seq: number; text: string };
@@ -215,8 +216,7 @@ export const STATUS_LABEL: Record<string, string> = {
   stopped: '已停止',
 };
 
-export function fmtUptime(secs: number | null | undefined): string {
-  if (secs == null) return '—';
+export function fmtUptime(secs: number | null | undefined): string {  if (secs == null) return '—';
   if (secs < 60) return `${secs}s`;
   if (secs < 3600) return `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, '0')}s`;
   return `${Math.floor(secs / 3600)}h${String(Math.floor((secs % 3600) / 60)).padStart(2, '0')}m`;

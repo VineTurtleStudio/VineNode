@@ -5,6 +5,11 @@ use serde_json::Value;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\vinenode";
 
+/// 管道名，测试或多实例场景可用 `VINENODE_PIPE` 覆盖（默认仍是 `\\.\pipe\vinenode`）。
+pub fn pipe_name() -> String {
+    std::env::var("VINENODE_PIPE").unwrap_or_else(|_| PIPE_NAME.to_string())
+}
+
 fn default_lines() -> usize {
     50
 }

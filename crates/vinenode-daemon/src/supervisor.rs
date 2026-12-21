@@ -74,6 +74,8 @@ pub struct ServiceStatus {
     pub last_exit: Option<ExitInfo>,
     pub log_file: String,
     pub port: Option<u16>,
+    /// 工作集字节数，取不到就是 None（服务未起或无权查询）
+    pub mem_bytes: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,10 @@ impl ServiceHandle {
         let uptime = s
             .started_at
             .map(|t| (Local::now() - t).num_seconds().max(0) as u64);
+        let mem_bytes = s
+            .pid
+            .filter(|_| s.status != "stopped")
+            .and_then(crate::metrics::rss_bytes);
         ServiceStatus {
             id: s.cfg.id.clone(),
             name: s.cfg.name.clone(),
@@ -101,6 +107,7 @@ impl ServiceHandle {
             last_exit: s.last_exit.clone(),
             log_file: s.log_path.display().to_string(),
             port: s.cfg.health.port,
+            mem_bytes,
         }
     }
 
@@ -325,6 +332,16 @@ async fn launch(
     line_rx: &mut Option<mpsc::Receiver<OutLine>>,
     shared: &Shared,
 ) -> Result<u32, String> {
+    // 端口已经被占着就不再起第二个实例：旧守护脚本、手工启动的进程都很可能正占着这个端口，
+    // 盲目拉起只会让两个实例抢同一个端口，把本来能用的服务拖下水。
+    if let Some(port) = cfg.health.port {
+        if port_open(port).await {
+            return Err(format!(
+                "端口 {port} 已被占用，已取消启动以免起第二个实例。可能是旧守护脚本或手工启动的同一服务；\
+                 查占用进程：netstat -ano | findstr :{port}。确要由 VineNode 接管，请先停掉占用方（或给服务换端口）。"
+            ));
+        }
+    }
     let (prog, args) = match cfg.kind {
         ServiceKind::McJava => cfg.mc_command()?,
         ServiceKind::Process => cfg.program_command()?,
