@@ -66,7 +66,7 @@ async fn run_cli(args: &[String]) -> i32 {
         "logs" => {
             let id = match positional.get(1) { Some(id) => id.to_string(), None => return usage() };
             let n = args.iter().position(|a| a == "-n").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(50);
-            Request::Logs { id, lines: n }
+            Request::Logs { id, lines: n, after: None }
         }
         "auto" => match (positional.get(1), positional.get(2).copied()) {
             (Some(id), Some("on")) => Request::AutoRestart { id: id.to_string(), enabled: true },
@@ -117,7 +117,11 @@ fn print_response(resp: Response, req: &Request, json_out: bool) -> i32 {
         Request::Logs { .. } => {
             if let Some(lines) = data.get("lines").and_then(|v| v.as_array()) {
                 for l in lines {
-                    println!("{}", l.as_str().unwrap_or(""));
+                    let text = match l {
+                        serde_json::Value::String(s) => s.as_str(),
+                        other => other.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                    };
+                    println!("{text}");
                 }
             }
             0

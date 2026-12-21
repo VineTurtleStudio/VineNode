@@ -18,7 +18,14 @@ pub enum Request {
     Restart { id: String },
     Send { id: String, line: String },
     AutoRestart { id: String, enabled: bool },
-    Logs { id: String, #[serde(default = "default_lines")] lines: usize },
+    Logs {
+        id: String,
+        #[serde(default = "default_lines")]
+        lines: usize,
+        /// If set, return lines with `seq > after` instead of the last `lines` lines.
+        #[serde(default)]
+        after: Option<u64>,
+    },
     Shutdown,
 }
 

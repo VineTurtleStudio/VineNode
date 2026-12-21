@@ -8,7 +8,8 @@
 
 - **M0 已落地**：workspace 骨架、`vined` 守护（单实例命名管道、服务模型 `service.toml`、进程/日志托管、IPC、CLI）
 - **M1 部分落地**：状态机、退避重启、失败熔断、维护模式（`auto on|off`）、优雅停止（stdin 停止命令 + 超时强杀）、启动就绪判定（日志标记 / 端口）、退出诊断 JSON、audit 日志、日志落盘
-- **未做**：Tauri 控制台（M2）、PTY/ConPTY 终端、`server.properties` 表单（M3）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包（M6）
+- **M2 已落地**：Tauri 2 控制台 `VineNode.exe` —— 托盘（关窗口只隐藏、退出控制台服务继续跑）、服务列表与状态、内置 xterm 终端（增量拉日志 + 输入行发 stdin + 历史命令）、启动/重启/停止/强制结束/停止并挂起、自动重启开关、危险操作确认弹窗、上次退出摘要；WebView2 数据目录放在 `data\webview`，不写 `%LOCALAPPDATA%`
+- **未做**：PTY/ConPTY 终端、配置页（`server.properties` 表单等，M3）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包与自启项管理（M6）、GUI 自动拉起 `vined`
 
 ## 目录
 
@@ -16,6 +17,9 @@
 Cargo.toml                     workspace
 crates/vinenode-core/          服务模型、配置加载、server.properties 读写
 crates/vinenode-daemon/        守护进程 vined（lib + bin）
+apps/vinenode/                 Tauri 2 控制台（VineNode.exe）
+  src/main.rs                  单命令 vn(req) 转发到管道 + 托盘 + 隐藏关闭
+  ui/                          React 18 + Vite + xterm.js 前端
 examples/                      现役服务的 service.toml 样例
 data/                          （运行时生成，不进仓库）
   services/<id>/service.toml   服务定义
@@ -23,6 +27,7 @@ data/                          （运行时生成，不进仓库）
   logs/<id>.log                每个服务的输出日志
   logs/vined.log               守护事件
   logs/audit.log               经 stdin 发过的命令
+  webview/                     VineNode.exe 的 WebView2 用户数据（便携）
 ```
 
 数据目录默认是 `vined.exe` 同级的 `data\`，环境变量 `VINENODE_DATA` 可覆盖（测试用）。
@@ -30,9 +35,23 @@ data/                          （运行时生成，不进仓库）
 ## 构建
 
 ```powershell
-cargo build            # 调试
-cargo build --release  # 产物 target\release\vined.exe
+cargo build                                   # vined + VineNode（调试）
+cargo build --release                         # 产物 target\release\vined.exe、VineNode.exe
+cargo test -p vinenode-core                   # server.properties 读写测试
+cd apps\vinenode\ui; npm install; npm run build   # 改了前端要先重建 ui\dist，再 cargo build -p vinenode
 ```
+
+前端产物 `ui\dist` 在 `cargo build` 时嵌入 exe，运行时不需要 Node。
+
+## 桌面控制台
+
+`VineNode.exe` 只管界面，真正托管服务的是同目录的 `vined.exe`；两者通过命名管道通信。守护没起时窗口顶部显示“vined 未连接”。
+
+- 左侧服务列表，右侧标题区显示状态 / PID / 运行时长 / 端口 / 上次退出摘要。
+- 按钮：启动、重启、停止、强制结束、停止并挂起（停止 + 关自动重启），以及「自动重启」开关。除启动外都弹确认框，强制结束标红。
+- 终端：xterm.js 渲染，每 350ms 按 `seq` 增量拉取输出；底部输入行回车发往服务 stdin，↑/↓ 翻历史，命令同时写入 `logs\audit.log`。
+- 关窗口只隐藏到托盘（`vined` 和服务不受影响）；托盘左键显示主窗口，右键菜单「显示主窗口 / 退出控制台（服务继续运行）」。
+- 当前是 M2 的第一版：终端只有「看 + 敲」，`配置`、`日志`、`网络`、`备份` 标签页和 PTY 终端还没做。
 
 ## 使用
 

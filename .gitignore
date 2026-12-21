@@ -2,4 +2,6 @@
 /data
 *.log
 **/node_modules
+apps/vinenode/ui/dist/
+apps/vinenode/gen/
 .DS_Store

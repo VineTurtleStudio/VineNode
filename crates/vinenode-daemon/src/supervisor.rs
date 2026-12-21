@@ -40,6 +40,12 @@ pub struct ExitInfo {
     pub diag_file: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogLine {
+    pub seq: u64,
+    pub text: String,
+}
+
 pub struct ServiceShared {
     pub cfg: ServiceConfig,
     pub status: String,
@@ -48,7 +54,8 @@ pub struct ServiceShared {
     pub failures: u32,
     pub auto_restart: bool,
     pub last_exit: Option<ExitInfo>,
-    pub ring: VecDeque<String>,
+    pub ring: VecDeque<LogLine>,
+    pub seq: u64,
     pub log_path: PathBuf,
 }
 
@@ -95,10 +102,20 @@ impl ServiceHandle {
         }
     }
 
-    pub fn tail(&self, n: usize) -> Vec<String> {
+    pub fn tail(&self, n: usize) -> Vec<LogLine> {
         let s = self.shared.lock().unwrap();
         let len = s.ring.len();
         s.ring.iter().skip(len.saturating_sub(n)).cloned().collect()
+    }
+
+    /// Lines with `seq > after`.
+    pub fn after(&self, after: u64) -> Vec<LogLine> {
+        let s = self.shared.lock().unwrap();
+        s.ring.iter().filter(|l| l.seq > after).cloned().collect()
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.shared.lock().unwrap().seq
     }
 
     pub fn is_running(&self) -> bool {
@@ -120,6 +137,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         auto_restart: true,
         last_exit: None,
         ring: VecDeque::with_capacity(RING_CAP),
+        seq: 0,
         log_path,
     }));
     let worker = shared.clone();
@@ -147,19 +165,21 @@ async fn pump<R: AsyncRead + Unpin>(r: R, stream: u8, tx: mpsc::Sender<OutLine>)
     }
 }
 
-fn push_line(shared: &Shared, stream: u8, text: &str) {
+fn push_line(shared: &Shared, stream: u8, text: &str, detect_startup: bool) {
     let mut s = shared.lock().unwrap();
     let line = if stream == 2 { format!("[stderr] {text}") } else { text.to_string() };
     if s.ring.len() >= RING_CAP {
         s.ring.pop_front();
     }
-    s.ring.push_back(line.clone());
+    s.seq += 1;
+    let seq = s.seq;
+    s.ring.push_back(LogLine { seq, text: line });
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.log_path) {
         let _ = writeln!(f, "[{stamp}] {text}");
     }
     // startup detection
-    if s.status == "starting" {
+    if detect_startup && s.status == "starting" {
         if let Some(pat) = s.cfg.health.startup_pattern.clone() {
             if !pat.is_empty() && text.contains(&pat) {
                 s.status = "running".into();
@@ -193,7 +213,7 @@ fn write_diag(
     code: Option<i32>,
     uptime_secs: u64,
     kind: &str,
-    ring: &VecDeque<String>,
+    ring: &VecDeque<LogLine>,
 ) -> Option<String> {
     #[derive(Serialize)]
     struct Diag<'a> {
@@ -219,7 +239,7 @@ fn write_diag(
         })
         .flatten();
     let len = ring.len();
-    let tail: Vec<String> = ring.iter().skip(len.saturating_sub(40)).cloned().collect();
+    let tail: Vec<String> = ring.iter().skip(len.saturating_sub(40)).map(|l| l.text.clone()).collect();
     let diag = Diag {
         detected_at: Local::now().to_rfc3339(),
         service: &cfg.id,
@@ -429,7 +449,7 @@ async fn run_service(
                         let res = write_stdin(&mut stdin, &line).await;
                         if res.is_ok() {
                             audit(&data_dir, &cfg.id, &line);
-                            push_line(&shared, 3, &format!("> {line}"));
+                            push_line(&shared, 3, &format!("> {line}"), false);
                         }
                         let _ = reply.send(res);
                     }
@@ -454,7 +474,7 @@ async fn run_service(
             line = async { line_rx.as_mut().unwrap().recv().await }, if line_rx.is_some() => {
                 match line {
                     Some(l) => {
-                        push_line(&shared, l.stream, &l.text);
+                        push_line(&shared, l.stream, &l.text, true);
                         if running_since.is_none() && shared.lock().unwrap().status == "running" {
                             running_since = Some(Instant::now());
                             start_deadline = None;
@@ -479,11 +499,11 @@ async fn run_service(
                 // drain lines that arrived before exit
                 if let Some(mut r) = line_rx.take() {
                     while let Ok(l) = r.try_recv() {
-                        push_line(&shared, l.stream, &l.text);
+                        push_line(&shared, l.stream, &l.text, true);
                     }
                 }
                 let last_pid = { shared.lock().unwrap().pid.take() };
-                let ring_oom = { shared.lock().unwrap().ring.iter().rev().take(200).any(|l| l.contains("OutOfMemoryError")) };
+                let ring_oom = { shared.lock().unwrap().ring.iter().rev().take(200).any(|l| l.text.contains("OutOfMemoryError")) };
                 let kind = if was_stopping { "requested" }
                     else if ring_oom { "oom" }
                     else if exit_code == Some(0) { "normal" }
@@ -491,8 +511,10 @@ async fn run_service(
                 let diag = write_diag(&data_dir, &cfg, last_pid, exit_code, uptime, kind, &shared.lock().unwrap().ring);
                 { let mut s = shared.lock().unwrap();
                   s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone() });
-                  s.started_at = None; s.ring.push_back(format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"));
+                  s.started_at = None;
                 }
+                // seq is bumped by push_line; append the marker through it
+                push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
                 log_daemon(&data_dir, &format!("{}: exited code={exit_code:?} kind={kind} uptime={uptime}s", cfg.id));
                 spawned_at = None;
                 running_since = None;

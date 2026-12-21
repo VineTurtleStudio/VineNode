@@ -78,8 +78,11 @@ impl Daemon {
                 }
                 Err(e) => Response::err(e),
             },
-            Request::Logs { id, lines } => match self.find(&id) {
-                Some(h) => Response::ok(json!({"id": id, "lines": h.tail(lines)})),
+            Request::Logs { id, lines, after } => match self.find(&id) {
+                Some(h) => match after {
+                    Some(a) => Response::ok(json!({"id": id, "lines": h.after(a), "next": h.last_seq()})),
+                    None => Response::ok(json!({"id": id, "lines": h.tail(lines), "next": h.last_seq()})),
+                },
                 None => Response::err(format!("unknown service '{id}'")),
             },
             Request::Shutdown => {
