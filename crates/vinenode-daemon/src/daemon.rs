@@ -1,16 +1,20 @@
 //! Daemon state: owns one supervisor handle per configured service and
 //! translates protocol requests into supervisor commands.
 
+use crate::builder;
+use crate::network;
 use crate::protocol::{Request, Response};
 use crate::supervisor::{audit, spawn_service, Ctrl, ServiceHandle, ServiceStatus};
 use chrono::Local;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use vinenode_core::load_services;
+use std::sync::{Arc, Mutex};
+use vinenode_core::{load_services, ServiceConfig};
 
 pub struct Daemon {
     pub data_dir: PathBuf,
-    pub services: Vec<ServiceHandle>,
+    services: Mutex<Vec<ServiceHandle>>,
+    pub job: builder::JobRef,
 }
 
 impl Daemon {
@@ -34,19 +38,108 @@ impl Daemon {
                 Err(e) => eprintln!("[vined] skip invalid service: {e}"),
             }
         }
-        Self { data_dir: data_dir.to_path_buf(), services }
+        // make sure network settings file exists (imports legacy ddns config on first run)
+        let _ = network::load_or_init(data_dir);
+        Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job() }
     }
 
     pub fn statuses(&self) -> Vec<ServiceStatus> {
-        self.services.iter().map(|s| s.snapshot()).collect()
+        self.services.lock().unwrap().iter().map(|s| s.snapshot()).collect()
     }
 
-    fn find(&self, id: &str) -> Option<&ServiceHandle> {
-        self.services.iter().find(|s| s.shared.lock().unwrap().cfg.id == id)
+    pub fn has_service(&self, id: &str) -> bool {
+        self.find(id).is_some()
     }
 
-    fn cfg_of(&self, id: &str) -> Option<vinenode_core::ServiceConfig> {
+    fn find(&self, id: &str) -> Option<ServiceHandle> {
+        self.services
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.shared.lock().unwrap().cfg.id == id)
+            .cloned()
+    }
+
+    fn cfg_of(&self, id: &str) -> Option<ServiceConfig> {
         self.find(id).map(|h| h.shared.lock().unwrap().cfg.clone())
+    }
+
+    /// Write `service.toml` for a new service and start supervising it.
+    pub fn register_service(&self, cfg: ServiceConfig, start_after: bool) -> Result<ServiceHandle, String> {
+        let id = cfg.id.clone();
+        if let Some(_) = self.find(&id) {
+            return Err(format!("服务 '{id}' 已存在"));
+        }
+        if !Path::new(&cfg.workdir).is_dir() {
+            return Err(format!("工作目录不存在：{}", cfg.workdir));
+        }
+        let dir = self.data_dir.join("services").join(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+        let path = dir.join("service.toml");
+        let text = cfg.to_toml_string();
+        std::fs::write(&path, &text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        // re-parse so the live config is exactly what a daemon restart would load
+        let cfg: ServiceConfig = toml::from_str(&text).map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            format!("service.toml 校验失败：{e}")
+        })?;
+        let handle = spawn_service(cfg, &self.data_dir);
+        self.services.lock().unwrap().push(handle.clone());
+        audit(&self.data_dir, &id, "service created");
+        if start_after {
+            let tx = handle.tx.clone();
+            let id2 = id.clone();
+            let spawn = async move {
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                if tx.send(Ctrl::Start(rtx)).await.is_ok() {
+                    if let Err(e) = rrx.await.unwrap_or_else(|_| Err("supervisor dropped the request".into())) {
+                        eprintln!("[vined] start {id2} after create failed: {e}");
+                    }
+                }
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn(spawn);
+                }
+                Err(_) => eprintln!("[vined] no tokio runtime to auto-start {id}"),
+            }
+        }
+        Ok(handle)
+    }
+
+    async fn remove_service(&self, id: &str) -> Result<serde_json::Value, String> {
+        let h = self.find(id).ok_or_else(|| format!("unknown service '{id}'"))?;
+        if h.is_running() {
+            return Err("请先停止服务再移除".into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = h.tx.send(Ctrl::Shutdown(tx)).await;
+        let _ = rx.await;
+        {
+            let mut list = self.services.lock().unwrap();
+            list.retain(|x| x.shared.lock().unwrap().cfg.id != id);
+        }
+        let dir = self.data_dir.join("services").join(id);
+        let backups = dir.join("backups");
+        let keep_backups = backups.is_dir() && backups.read_dir().map(|mut d| d.next().is_some()).unwrap_or(false);
+        if keep_backups {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if e.file_name() == "backups" {
+                        continue;
+                    }
+                    if e.path().is_dir() {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    } else {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        audit(&self.data_dir, id, "service removed");
+        Ok(json!({"id": id, "kept_backups": keep_backups, "backups_dir": if keep_backups { Some(backups.display().to_string()) } else { None }}))
     }
 
     async fn ctrl(&self, id: &str, make: impl FnOnce(tokio::sync::oneshot::Sender<Result<(), String>>) -> Ctrl) -> Result<(), String> {
@@ -56,7 +149,7 @@ impl Daemon {
         rx.await.map_err(|_| "supervisor dropped the request".to_string())?
     }
 
-    pub async fn handle(&self, req: Request) -> Response {
+    pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
         match req {
             Request::Status => Response::ok(json!(self.statuses())),
             Request::Start { id } => match self.ctrl(&id, Ctrl::Start).await {
@@ -176,17 +269,104 @@ impl Daemon {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e),
             },
-            Request::Shutdown => {
-                for s in &self.services {
-                    let _ = s.tx.send(Ctrl::Shutdown).await;
+            Request::RemoveService { id } => match self.remove_service(&id).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e),
+            },
+            Request::EnvProbe => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || builder::env_probe(&data_dir)).await {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err(format!("env probe failed: {e}")),
                 }
-                // let supervisors kill children before the process exits
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+            Request::McVersions => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || builder::mc_versions(&data_dir)).await {
+                    Ok(Ok(v)) => Response::ok(v),
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
+            Request::McLoaders { mc_version } => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || builder::mc_loaders(&data_dir, &mc_version)).await {
+                    Ok(Ok(v)) => Response::ok(v),
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
+            Request::BuilderInstall { spec } => {
+                match builder::try_begin(self, &spec) {
+                    Ok(()) => {
+                        builder::spawn_job(self.clone(), spec);
+                        Response::ok(json!({"started": true, "job_id": self.job.lock().unwrap().job_id}))
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::BuilderStatus => Response::ok(builder::status(&self.job)),
+            Request::NetworkConfig => Response::ok(network::config_json(&self.data_dir)),
+            Request::SetNetworkConfig { patch } => match network::apply_patch(&self.data_dir, &patch) {
+                Ok(cfg) => {
+                    audit(&self.data_dir, "network", "network settings updated");
+                    Response::ok(serde_json::to_value(cfg).unwrap_or(json!({})))
+                }
+                Err(e) => Response::err(e),
+            },
+            Request::NetworkStatus => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || network::status(&data_dir)).await {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err(format!("network status failed: {e}")),
+                }
+            }
+            Request::DdnsSync => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || network::ddns_sync(&data_dir)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "network", &format!("ddns sync: {v}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("ddns sync failed: {e}")),
+                }
+            }
+            Request::Shutdown => {
+                let list: Vec<ServiceHandle> = self.services.lock().unwrap().clone();
+                let mut waits = Vec::new();
+                for s in &list {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if s.tx.send(Ctrl::Shutdown(tx)).await.is_ok() {
+                        waits.push(rx);
+                    }
+                }
+                // Give every service the chance to save and exit on its own (stop command + stop_timeout).
+                let longest = list
+                    .iter()
+                    .map(|s| s.shared.lock().unwrap().cfg.control.stop_timeout_secs)
+                    .max()
+                    .unwrap_or(0) as u64;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(longest + 20);
+                for rx in waits {
+                    let _ = tokio::time::timeout_at(deadline, rx).await;
+                }
+                let stopped: Vec<String> = self
+                    .services
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| {
+                        let st = s.shared.lock().unwrap();
+                        format!("{}={}", st.cfg.id, st.status)
+                    })
+                    .collect();
+                audit(&self.data_dir, "daemon", "shutdown");
                 tokio::spawn(async {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     std::process::exit(0);
                 });
-                Response::ok(json!({"shutdown": true, "at": Local::now().to_rfc3339()}))
+                Response::ok(json!({"shutdown": true, "at": Local::now().to_rfc3339(), "services": stopped}))
             }
         }
     }

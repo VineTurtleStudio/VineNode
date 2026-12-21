@@ -11,6 +11,9 @@ args = ["server.js"]
 policy = "on-failure"
 backoff = [3, 5, 10]
 
+[health]
+port = 8787
+
 [autostart]
 enabled = true
 trigger = "logon"

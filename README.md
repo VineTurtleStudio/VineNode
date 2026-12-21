@@ -10,7 +10,10 @@
 - **M1 部分落地**：状态机、退避重启、失败熔断、维护模式（`auto on|off`）、优雅停止（stdin 停止命令 + 超时强杀）、启动就绪判定（日志标记 / 端口）、退出诊断 JSON、audit 日志、日志落盘
 - **M2 已落地**：Tauri 2 控制台 `VineNode.exe` —— 托盘（关窗口只隐藏、退出控制台服务继续跑）、服务列表与状态、内置 xterm 终端（增量拉日志 + 输入行发 stdin + 历史命令）、启动/重启/停止/强制结束/停止并挂起、自动重启开关、危险操作确认弹窗、上次退出摘要；WebView2 数据目录放在 `data\webview`，不写 `%LOCALAPPDATA%`
 - **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
-- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁、mods/plugins 开关、RCON 热备份（M3 剩余项）、Cloudflare/DDNS/Sakura 面板（M4）、VineChat/FileBridge 正式托管与旧脚本退场（M5）、发布打包与自启项管理（M6）、GUI 自动拉起 `vined`
+- **M4 已落地**：`网络` 页 —— 玩家连接地址卡片（一键复制）、Cloudflare zone 与 DNS 记录表（可筛选）、SRV 记录与期望值比对、樱花穿透三段探测（frpc 进程 / 隧道远端节点可达 / 本地端口监听）、DDNS 公网 IP 对比与手动同步（更新或新建 A 记录，仅在点击时执行）、主域名 HTTP 可达性；下方可折叠编辑 `data\network.toml`（首次启动自动从旧 `ddns\config.json` 导入 Zone ID 与 Token，密钥只留在本机）
+- **M5 已落地**：动态增删服务（`register_service` / `remove-service`，移除只删定义、保留非空备份）、`＋ 新建服务` 向导 —— Minecraft 从零安装（原版 / Paper / Fabric / Arclight，版本清单 900+ 版本按正式版/快照筛选，加载器可用性实时查询，Java 运行时探测与 Temurin 镜像下载，EULA、`server.properties`、`service.toml` 全自动生成，安装后可直接启动）、登记已有 VineChat / FileBridge 目录、登记任意自定义进程；进度条 + 步骤 + 实时日志，任务在后台运行；`VineNode.exe` 启动时若 `vined` 未运行会自动拉起同目录的 `vined.exe daemon`
+- **M6 已落地**：release 双 exe 绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，登录后自启计划任务 `VineNode-Daemon`，旧守护脚本与任务归档到 `retired\`，现役 MC / VineChat / FileBridge 由 VineNode 托管
+- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁表单、mods/plugins 开关、RCON 热备份、孤儿进程认领（`owned.json`）、插件安装器、导入已有整合包
 
 ## 目录
 
@@ -18,18 +21,31 @@
 Cargo.toml                     workspace
 crates/vinenode-core/          服务模型、配置加载、server.properties 读写
 crates/vinenode-daemon/        守护进程 vined（lib + bin）
+  src/builder.rs               “从零搭建”任务引擎（环境探测、MC 版本/加载器、下载与安装）
+  src/network.rs               Cloudflare / SRV / SakuraFrp / DDNS 状态与同步
 apps/vinenode/                 Tauri 2 控制台（VineNode.exe）
-  src/main.rs                  单命令 vn(req) 转发到管道 + 托盘 + 隐藏关闭
+  src/main.rs                  单命令 vn(req) 转发到管道 + 自动拉起 vined + 托盘 + 隐藏关闭
   ui/                          React 18 + Vite + xterm.js 前端
+    src/App.tsx                左侧服务列表 + 顶部导航（服务 / 网络 / ＋ 新建服务）
+    src/TerminalView.tsx       内置终端
+    src/ConfigView.tsx         service.toml 常用项 + server.properties + 移除服务
+    src/BackupView.tsx         世界备份 / 恢复
+    src/CreateView.tsx         新建服务向导
+    src/NetworkView.tsx        网络与 DNS 面板
 examples/                      现役服务的 service.toml 样例
 data/                          （运行时生成，不进仓库）
   services/<id>/service.toml   服务定义
   services/<id>/exit/          退出诊断 exit-<时间>.json
+  services/<id>/backups/       世界备份 zip
   logs/<id>.log                每个服务的输出日志
   logs/vined.log               守护事件
   logs/audit.log               经 stdin 发过的命令
+  cache/                       版本清单、Arclight 发布列表缓存
+  network.toml                 网络面板设置（含 Cloudflare Token，仅本机）
   webview/                     VineNode.exe 的 WebView2 用户数据（便携）
 ```
+
+已部署的成品在 `C:\VineTurtleStudio\Tools\VineNode\`（`VineNode.exe`、`vined.exe`、`data\`、`retired\`），登录后由计划任务 `VineNode-Daemon` 拉起 `vined daemon`。
 
 数据目录默认是 `vined.exe` 同级的 `data\`，环境变量 `VINENODE_DATA` 可覆盖（测试用）。
 
@@ -46,16 +62,22 @@ cd apps\vinenode\ui; npm install; npm run build   # 改了前端要先重建 ui\
 
 ## 桌面控制台
 
-`VineNode.exe` 只管界面，真正托管服务的是同目录的 `vined.exe`；两者通过命名管道通信。守护没起时窗口顶部显示“vined 未连接”。
+`VineNode.exe` 只管界面，真正托管服务的是同目录的 `vined.exe`；两者通过命名管道通信。窗口打开时如果 `vined` 没在运行，GUI 会自动启动同目录的 `vined.exe daemon` 并重试请求。
 
-- 左侧服务列表，右侧标题区显示状态 / PID / 运行时长 / 端口 / 上次退出摘要。
-- 按钮：启动、重启、停止、强制结束、停止并挂起（停止 + 关自动重启），以及「自动重启」开关。除启动外都弹确认框，强制结束标红。
-- 三个标签页：「终端」「配置」「备份」。
+顶部导航分三块：
+
+- **服务**：左侧服务列表，右侧标题区显示状态 / PID / 运行时长 / 端口 / 上次退出摘要。按钮：启动、重启、停止、强制结束、停止并挂起（停止 + 关自动重启），以及「自动重启」开关。除启动外都弹确认框，强制结束标红。三个标签页：
   - 终端：xterm.js 渲染，每 350ms 按 `seq` 增量拉取输出；底部输入行回车发往服务 stdin，↑/↓ 翻历史，命令同时写入 `logs\audit.log`。
-  - 配置：上半部分是 `service.toml` 的常用项（重启策略、启动守护时自启、MC 的 Xms/Xmx），下半部分是按分组排好的 `server.properties`；有改动时底部出现保存栏。缺 `server.properties` 的服务只显示运行设置。
+  - 配置：上半部分是 `service.toml` 的常用项（重启策略、启动守护时自启、MC 的 Xms/Xmx），下半部分是按分组排好的 `server.properties`；有改动时底部出现保存栏。页底「从 VineNode 移除」只删除服务定义，不动工作目录和存档（服务需先停止）。
   - 备份：针对 MC 类服务，备份放在 `data\services\<id>\backups\world-<时间>.zip`；运行中可备份不可恢复。
+- **网络**：连接信息、Cloudflare / SRV / SakuraFrp / DDNS / 站点状态、DNS 记录表、`network.toml` 编辑器。DDNS 同步、改设置都只在用户点击时执行。
+- **＋ 新建服务**：四种来源
+  - Minecraft 服务器：选版本（正式版/快照/全部）→ 选加载器（原版 / Paper / Fabric / Arclight，不可用的置灰并说明）→ 选 Java（或一键下载 Temurin JRE 17/21/25，优先清华 TUNA 镜像，失败回退官方 API）→ 填端口/内存/MOTD 等 → 勾选 EULA → 开始安装。安装过程显示步骤、进度条、实时日志，完成后自动写入 `eula.txt`、`server.properties`、`service.toml` 并登记服务，可立即启动。Arclight 等 GitHub 资产在直连过慢时会自动切换到 `gh-proxy.com` / `ghproxy.net` 镜像。
+  - VineChat / FileBridge：只登记已有目录，不重新下载；VineChat 支持数据目录和 `-backup-offsite`，FileBridge 自动探测 Node 并从 `config.json` 读端口。
+  - 自定义进程：任意程序 + 参数、可选端口/就绪日志标记/停止命令。
+  - 同一时刻只允许一个安装任务；切走页面任务照常进行，再回来会继续显示进度。
 - 关窗口只隐藏到托盘（`vined` 和服务不受影响）；托盘左键显示主窗口，右键菜单「显示主窗口 / 退出控制台（服务继续运行）」。
-- `日志`、`网络` 标签页和 PTY 终端还没做。
+- `日志` 总标签页（跨服务聚合）和 PTY 终端还没做。
 
 ## 使用
 
@@ -72,8 +94,8 @@ vined shutdown               # 停止所有服务并退出守护
 ```
 
 IPC 是命名管道 `\\.\pipe\vinenode`，每行一个 JSON：
-`{"cmd":"status"}`、`{"cmd":"start","id":"mc"}`、`{"cmd":"stop","id":"mc","force":false}`、`{"cmd":"restart","id":"mc"}`、`{"cmd":"send","id":"mc","line":"say hi"}`、`{"cmd":"auto-restart","id":"mc","enabled":false}`、`{"cmd":"logs","id":"mc","lines":50}`、`{"cmd":"props","id":"mc"}`、`{"cmd":"set-props","id":"mc","changes":{"motd":"hi"}}`、`{"cmd":"service-settings","id":"mc"}`、`{"cmd":"set-service-settings","id":"mc","xms":"2G","xmx":"6G","policy":"on-failure","autostart":true}`（字段都可只传一部分）、`{"cmd":"backups","id":"mc"}`、`{"cmd":"backup-create","id":"mc"}`、`{"cmd":"backup-restore","id":"mc","file":"world-20261222-041311.zip"}`、`{"cmd":"backup-delete","id":"mc","file":"..."}`、`{"cmd":"shutdown"}`。
-同一时刻只允许一个 `vined` 实例（第二次启动会因管道已被占用直接退出）。
+`{"cmd":"status"}`、`{"cmd":"start","id":"mc"}`、`{"cmd":"stop","id":"mc","force":false}`、`{"cmd":"restart","id":"mc"}`、`{"cmd":"send","id":"mc","line":"say hi"}`、`{"cmd":"auto-restart","id":"mc","enabled":false}`、`{"cmd":"logs","id":"mc","lines":50}`、`{"cmd":"props","id":"mc"}`、`{"cmd":"set-props","id":"mc","changes":{"motd":"hi"}}`、`{"cmd":"service-settings","id":"mc"}`、`{"cmd":"set-service-settings","id":"mc","xms":"2G","xmx":"6G","policy":"on-failure","autostart":true}`（字段都可只传一部分）、`{"cmd":"backups","id":"mc"}`、`{"cmd":"backup-create","id":"mc"}`、`{"cmd":"backup-restore","id":"mc","file":"world-20261222-041311.zip"}`、`{"cmd":"backup-delete","id":"mc","file":"..."}`、`{"cmd":"remove-service","id":"mc"}`、`{"cmd":"env-probe"}`、`{"cmd":"mc-versions"}`、`{"cmd":"mc-loaders","mc_version":"1.21.11"}`、`{"cmd":"builder-install","spec":{"kind":"mc|java|vinechat|filebridge|custom", ...}}`、`{"cmd":"builder-status"}`、`{"cmd":"network-config"}`、`{"cmd":"set-network-config","patch":{...}}`、`{"cmd":"network-status"}`、`{"cmd":"ddns-sync"}`、`{"cmd":"shutdown"}`。
+同一时刻只允许一个 `vined` 实例（第二次启动会因管道已被占用直接退出）。`builder-install` 会先做同步校验（ID 格式、目录非空、EULA 等），通过后立即返回 `{job_id, started:true}`，结果通过 `builder-status` 轮询。
 
 ## service.toml
 
@@ -120,6 +142,7 @@ trigger = "logon"
 
 ## 注意
 
-- 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；`vined shutdown` 会结束所有托管子进程。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
-- `start.bat` 仍然能手工起 MC，但会绕开守护并触发守护再起一个实例（端口冲突）；由 VineNode 托管后停掉旧 `GrapeLeaf-MC-Watchdog` 任务和启动快捷方式。
+- 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；日志按字节读取，UTF-8 解码失败的行回退 GBK（Arclight/NeoForge 在中文 Windows 下会输出 GBK），不会因编码问题断流。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
+- `vined shutdown` 走优雅退出：对每个服务发送 `stop_command`（MC 为 `stop`）并等待进程自行退出，超过 `stop_timeout_secs` 才强杀，全部处理完再回复并退出，因此 MC 会正常存档。
+- 旧守护已退役：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 已注销，其 XML 与启动目录快捷方式归档在 `retired\`；旧脚本 `MinecraftServer\start.bat`、`VineChat\run-server.ps1`、`FileBridge\start-hidden.vbs` 仅留档，不要再手工执行，否则会绕开守护造成端口冲突。登录自启由计划任务 `VineNode-Daemon` 负责，桌面快捷方式 `VineNode.lnk` 只打开控制台。
 - `terminal = "pty"` 字段已保留，ConPTY 还没接。

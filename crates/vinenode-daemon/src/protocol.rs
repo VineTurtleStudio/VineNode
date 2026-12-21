@@ -47,6 +47,21 @@ pub enum Request {
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },
+    /// Remove a service from the daemon (must be stopped first).
+    RemoveService { id: String },
+    /// Probe local runtimes (java / node) and common install folders.
+    EnvProbe,
+    /// Minecraft version list from Mojang manifest (cached, offline-fallback).
+    McVersions,
+    /// Which server loaders support the given Minecraft version.
+    McLoaders { mc_version: String },
+    /// Start a background install job ("from scratch" wizard). `spec.kind` = mc | vinechat | filebridge | custom.
+    BuilderInstall { spec: Value },
+    BuilderStatus,
+    NetworkConfig,
+    SetNetworkConfig { patch: Value },
+    NetworkStatus,
+    DdnsSync,
     Shutdown,
 }
 

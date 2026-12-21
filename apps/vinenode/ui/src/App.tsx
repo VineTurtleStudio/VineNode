@@ -3,8 +3,11 @@ import { api, fmtUptime, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
+import CreateView from './CreateView';
+import NetworkView from './NetworkView';
 
 type Tab = 'terminal' | 'config' | 'backup';
+type View = 'service' | 'create' | 'network';
 
 type Dialog = {
   title: string;
@@ -20,6 +23,7 @@ export default function App() {
   const [connError, setConnError] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('terminal');
+  const [view, setView] = useState<View>('service');
   const [notice, setNotice] = useState<string>('');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
@@ -102,6 +106,17 @@ export default function App() {
           <span className="brand-mark">V</span>
           <span className="brand-name">VineNode</span>
         </div>
+        <div className="topnav">
+          <button className={`topnav-btn ${view === 'service' ? 'active' : ''}`} onClick={() => setView('service')}>
+            服务
+          </button>
+          <button className={`topnav-btn ${view === 'network' ? 'active' : ''}`} onClick={() => setView('network')}>
+            网络
+          </button>
+          <button className={`topnav-btn ${view === 'create' ? 'active' : ''}`} onClick={() => setView('create')}>
+            ＋ 新建服务
+          </button>
+        </div>
         <div className="conn">
           {connected === true && <span className="conn-ok">● vined 已连接</span>}
           {connected === false && (
@@ -116,9 +131,16 @@ export default function App() {
       <div className="body">
         <aside className="sidebar">
           <div className="sidebar-title">服务</div>
-          {services.length === 0 && <div className="empty">没有已登记的服务。在 data\services\&lt;id&gt;\service.toml 放一份服务定义后重启 vined。</div>}
+          {services.length === 0 && <div className="empty">还没有服务。点顶部的「＋ 新建服务」从零安装一个，或把现成的服务端目录登记进来。</div>}
           {services.map((s) => (
-            <button key={s.id} className={`svc-item ${s.id === selectedId ? 'active' : ''}`} onClick={() => setSelectedId(s.id)}>
+            <button
+              key={s.id}
+              className={`svc-item ${view === 'service' && s.id === selectedId ? 'active' : ''}`}
+              onClick={() => {
+                setSelectedId(s.id);
+                setView('service');
+              }}
+            >
               <span className={`dot st-${s.status}`} />
               <span className="svc-text">
                 <span className="svc-name">{s.name}</span>
@@ -132,8 +154,29 @@ export default function App() {
         </aside>
 
         <main className="main">
-          {!selected && <div className="empty-main">选择左侧的服务查看终端与控制项。</div>}
-          {selected && (
+          {view === 'create' && (
+            <section className="page-wrap">
+              <CreateView
+                onNotice={toast}
+                onDone={(id) => {
+                  if (id) setSelectedId(id);
+                  setView('service');
+                  void tick();
+                }}
+              />
+            </section>
+          )}
+          {view === 'network' && (
+            <section className="page-wrap">
+              <NetworkView onNotice={toast} />
+            </section>
+          )}
+          {view === 'service' && !selected && (
+            <div className="empty-main">
+              {services.length === 0 ? '还没有登记任何服务，点顶部「＋ 新建服务」开始。' : '选择左侧的服务查看终端与控制项。'}
+            </div>
+          )}
+          {view === 'service' && selected && (
             <>
               <section className="svc-head">
                 <div className="svc-title">
@@ -211,7 +254,17 @@ export default function App() {
               )}
               {tab === 'config' && (
                 <section className="page-wrap">
-                  <ConfigView key={selected.id} service={selected} onNotice={toast} onChanged={() => void tick()} />
+                  <ConfigView
+                    key={selected.id}
+                    service={selected}
+                    onNotice={toast}
+                    onChanged={() => void tick()}
+                    ask={setDialog}
+                    onRemoved={() => {
+                      setSelectedId(null);
+                      void tick();
+                    }}
+                  />
                 </section>
               )}
               {tab === 'backup' && (

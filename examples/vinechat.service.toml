@@ -5,7 +5,7 @@ workdir = 'C:\VineTurtleStudio\VineChat'
 
 [launch]
 program = 'bin\vinechat-server.exe'
-args = ["-addr", ":8080", "-data", 'C:\VineTurtleStudio\VineChat\data']
+args = ["-addr", ":8080", "-data", 'C:\VineTurtleStudio\VineChat\data', "-backup-offsite", 'D:\VineChatBackups']
 
 [restart]
 policy = "on-failure"

@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, PropEntry, PropsData, ServiceStatus, SettingsData } from './api';
 
+type AskDialog = (d: { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> | void }) => void;
+
 type Props = {
   service: ServiceStatus;
   onNotice: (msg: string) => void;
   onChanged: () => void;
+  ask: AskDialog;
+  onRemoved: () => void;
 };
 
 const POLICY_LABEL: Record<string, string> = {
@@ -13,7 +17,7 @@ const POLICY_LABEL: Record<string, string> = {
   never: '不自动重启',
 };
 
-export default function ConfigView({ service, onNotice, onChanged }: Props) {
+export default function ConfigView({ service, onNotice, onChanged, ask, onRemoved }: Props) {
   const [propsData, setPropsData] = useState<PropsData | null>(null);
   const [propsError, setPropsError] = useState('');
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -246,6 +250,41 @@ export default function ConfigView({ service, onNotice, onChanged }: Props) {
             </button>
           </div>
         )}
+      </section>
+
+      <section className="card danger-card">
+        <h3>从 VineNode 移除</h3>
+        <p className="hint">
+          只删除 VineNode 里的服务定义（data\services\{service.id}），不会删除工作目录、程序文件和世界存档；已有的备份目录如果非空会保留。
+          {service.status !== 'stopped' && service.status !== 'crashed' ? ' 该服务正在运行或正在切换状态，请先停止后再移除。' : ''}
+        </p>
+        <div className="card-foot">
+          <button
+            className="btn danger"
+            disabled={busy || (service.status !== 'stopped' && service.status !== 'crashed')}
+            onClick={() =>
+              ask({
+                title: `从 VineNode 移除 ${service.name}？`,
+                body: `将删除服务定义 data\\services\\${service.id}，之后 VineNode 不再管理它。工作目录里的文件和存档不受影响，可以以后再登记回来。`,
+                confirmLabel: '移除服务',
+                danger: true,
+                onConfirm: async () => {
+                  setBusy(true);
+                  const res = await api.removeService(service.id);
+                  setBusy(false);
+                  if (!res.ok) {
+                    onNotice(res.error ?? '移除失败');
+                    return;
+                  }
+                  onNotice(`已移除服务 ${service.name}（文件未删除）`);
+                  onRemoved();
+                },
+              })
+            }
+          >
+            移除该服务
+          </button>
+        </div>
       </section>
     </div>
   );

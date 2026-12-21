@@ -39,28 +39,15 @@ pub async fn serve(daemon: Arc<Daemon>) -> Result<(), String> {
         .first_pipe_instance(true)
         .create(PIPE_NAME)
         .map_err(|e| format!("another vined instance is already listening on {PIPE_NAME}: {e}"))?;
-    // 预建几个待连接实例，避免多个客户端同时打开管道时撞上 ERROR_PIPE_BUSY(231)
-    let mut spare: Vec<NamedPipeServer> = Vec::new();
-    for _ in 0..3 {
-        spare.push(
-            ServerOptions::new()
-                .create(PIPE_NAME)
-                .map_err(|e| format!("pipe create failed: {e}"))?,
-        );
-    }
     loop {
         server.connect().await.map_err(|e| format!("pipe connect failed: {e}"))?;
         let conn = server;
-        // 立刻补上一个新的待连接实例，再把这一个交给任务
-        server = match spare.pop() {
-            Some(s) => s,
-            None => ServerOptions::new()
-                .create(PIPE_NAME)
-                .map_err(|e| format!("pipe create failed: {e}"))?,
-        };
-        if let Ok(extra) = ServerOptions::new().create(PIPE_NAME) {
-            spare.push(extra);
-        }
+        // create the next listening instance before handing this one to a task
+        // (extra instances must NOT be pre-created: clients may connect to an idle one and hang;
+        //  concurrent clients are handled by the retry loop in `call`)
+        server = ServerOptions::new()
+            .create(PIPE_NAME)
+            .map_err(|e| format!("pipe create failed: {e}"))?;
         let d = daemon.clone();
         tokio::spawn(async move {
             serve_conn(conn, d).await;

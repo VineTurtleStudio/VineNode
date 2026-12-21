@@ -54,6 +54,116 @@ export const api = {
   createBackup: (id: string) => vn({ cmd: 'backup-create', id }),
   restoreBackup: (id: string, file: string) => vn({ cmd: 'backup-restore', id, file }),
   deleteBackup: (id: string, file: string) => vn({ cmd: 'backup-delete', id, file }),
+  removeService: (id: string) => vn({ cmd: 'remove-service', id }),
+  envProbe: () => vn({ cmd: 'env-probe' }),
+  mcVersions: () => vn({ cmd: 'mc-versions' }),
+  mcLoaders: (mc_version: string) => vn({ cmd: 'mc-loaders', mc_version }),
+  builderInstall: (spec: Record<string, unknown>) => vn({ cmd: 'builder-install', spec }),
+  builderStatus: () => vn({ cmd: 'builder-status' }),
+  networkConfig: () => vn({ cmd: 'network-config' }),
+  setNetworkConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-network-config', patch }),
+  networkStatus: () => vn({ cmd: 'network-status' }),
+  ddnsSync: () => vn({ cmd: 'ddns-sync' }),
+};
+
+export type JavaInfo = { path: string; version: string; major: number };
+
+export type EnvProbe = {
+  java: JavaInfo[];
+  node: { path: string; version: string } | null;
+  java_root: string;
+  dirs: {
+    mc_root: string;
+    vinechat: { path: string; exists: boolean };
+    filebridge: { path: string; exists: boolean };
+  };
+};
+
+export type McVersion = { id: string; type: string; releaseTime: string };
+export type McVersionsData = { latest: { release: string; snapshot: string }; versions: McVersion[] };
+
+export type LoaderInfo = { id: string; label: string; available: boolean; note: string; detail: string };
+export type LoadersData = { mc_version: string; loaders: LoaderInfo[] };
+
+export type BuilderJob = {
+  active: boolean;
+  job_id: number;
+  kind: string;
+  title: string;
+  state: 'idle' | 'running' | 'done' | 'error';
+  step: string;
+  percent: number;
+  message: string;
+  log: string[];
+  result: Record<string, any> | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  service_id: string | null;
+};
+
+export type NetworkConfig = {
+  domain: string;
+  zone_id: string;
+  api_token: string;
+  mc_host: string;
+  srv_name: string;
+  srv_target: string;
+  srv_port: number;
+  tunnel_id: number;
+  local_port: number;
+  ddns_record: string;
+};
+
+export type DnsRecord = {
+  id: string;
+  name: string;
+  type: string;
+  content: string;
+  proxied: boolean;
+  ttl: number;
+  priority: number | null;
+  weight: number | null;
+  port: number | null;
+  target: string | null;
+};
+
+export type NetworkStatus = {
+  config_file: string;
+  domain: string;
+  mc_host: string;
+  connect: { address: string; srv: { name: string; target: string; port: number } | null; hint: string };
+  cloudflare:
+    | {
+        ok: true;
+        zone: { name: string; status: string; plan: string; nameservers: string[] };
+        records: DnsRecord[];
+        srv: {
+          name: string;
+          expected: { target: string; port: number };
+          record: DnsRecord | null;
+          match: boolean | null;
+        };
+      }
+    | { ok: false; error: string };
+  sakura: {
+    frpc_running: boolean;
+    service_running: boolean;
+    tunnel_id: number;
+    target: string;
+    target_reachable: boolean;
+    local_port: number;
+    local_port_open: boolean;
+    tunnel_up: boolean;
+  };
+  ddns: {
+    record: string;
+    public_ip: string | null;
+    record_ip: string | null;
+    match: boolean;
+    error: string | null;
+  };
+  http: { url: string; ok: boolean; status?: number; error?: string }[];
 };
 
 export type PropFieldKind = { type: 'bool' } | { type: 'int' } | { type: 'str' } | { type: 'enum'; options: string[] };

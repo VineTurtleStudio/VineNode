@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vinenode_core::{RestartPolicy, ServiceConfig, ServiceKind};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -27,7 +27,8 @@ pub enum Ctrl {
     Restart(Reply),
     Send { line: String, reply: Reply },
     SetAuto { enabled: bool, reply: Reply },
-    Shutdown,
+    /// Graceful shutdown: stop the process (via stop command if configured, else kill) and reply once it has exited.
+    Shutdown(Reply),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +76,7 @@ pub struct ServiceStatus {
     pub port: Option<u16>,
 }
 
+#[derive(Clone)]
 pub struct ServiceHandle {
     pub tx: mpsc::Sender<Ctrl>,
     pub shared: Shared,
@@ -151,16 +153,74 @@ struct OutLine {
     text: String,
 }
 
-async fn pump<R: AsyncRead + Unpin>(r: R, stream: u8, tx: mpsc::Sender<OutLine>) {
-    let mut lines = BufReader::new(r).lines();
+async fn pump<R: AsyncRead + Unpin>(mut r: R, stream: u8, tx: mpsc::Sender<OutLine>) {
+    // Read raw bytes and split on '\n' ourselves: `lines()` gives up on the first non-UTF-8 byte
+    // (Arclight / NeoForge print GBK on zh-CN Windows), which used to silently stop the output pump.
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let send = |raw: &[u8]| -> Option<OutLine> {
+        let mut end = raw.len();
+        while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+            end -= 1;
+        }
+        let raw = &raw[..end];
+        let text = match std::str::from_utf8(raw) {
+            Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
+            Err(_) => {
+                // mixed output: decode the invalid parts as GBK, the rest as UTF-8
+                let mut out = String::with_capacity(raw.len());
+                let mut rest = raw;
+                while !rest.is_empty() {
+                    match std::str::from_utf8(rest) {
+                        Ok(s) => {
+                            out.push_str(s);
+                            break;
+                        }
+                        Err(e) => {
+                            let good = e.valid_up_to();
+                            if good > 0 {
+                                out.push_str(std::str::from_utf8(&rest[..good]).unwrap_or(""));
+                            }
+                            // take bytes up to the next ASCII byte as one GBK run
+                            let mut bad = good;
+                            while bad < rest.len() && rest[bad] >= 0x80 {
+                                bad += 1;
+                            }
+                            if bad == good {
+                                bad += 1;
+                                out.push('\u{fffd}');
+                            } else {
+                                let (decoded, _, _) = encoding_rs::GBK.decode(&rest[good..bad]);
+                                out.push_str(&decoded);
+                            }
+                            rest = &rest[bad..];
+                        }
+                    }
+                }
+                out.trim_start_matches('\u{feff}').to_string()
+            }
+        };
+        Some(OutLine { stream, text: text.to_string() })
+    };
     loop {
-        match lines.next_line().await {
-            Ok(Some(text)) => {
-                if tx.send(OutLine { stream, text }).await.is_err() {
-                    break;
+        match r.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let Some(out) = send(&line) else { return };
+                    if tx.send(out).await.is_err() {
+                        return;
+                    }
                 }
             }
-            _ => break,
+            Err(_) => break,
+        }
+    }
+    if !buf.is_empty() {
+        if let Some(out) = send(&buf) {
+            let _ = tx.send(out).await;
         }
     }
 }
@@ -357,6 +417,8 @@ async fn run_service(
     let mut start_deadline: Option<Instant> = None;
     let mut spawned_at: Option<Instant> = None;
     let mut running_since: Option<Instant> = None;
+    // set while a graceful Shutdown is in progress; answered once the process has actually exited
+    let mut shutdown_reply: Option<Reply> = None;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
@@ -465,7 +527,26 @@ async fn run_service(
                         }
                         let _ = reply.send(Ok(()));
                     }
-                    Some(Ctrl::Shutdown) | None => {
+                    Some(Ctrl::Shutdown(reply)) => {
+                        restart_at = None;
+                        pending_restart = false;
+                        if let Some(c) = child.as_mut() {
+                            shutdown_reply = Some(reply);
+                            stopping = true;
+                            stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
+                            if let Some(stop_line) = cfg.stop_line() {
+                                { let mut s = shared.lock().unwrap(); s.status = "stopping".into(); }
+                                let _ = write_stdin(&mut stdin, &stop_line).await;
+                            } else {
+                                let _ = c.kill().await;
+                            }
+                        } else {
+                            { let mut s = shared.lock().unwrap(); s.status = "stopped".into(); }
+                            let _ = reply.send(Ok(()));
+                            break;
+                        }
+                    }
+                    None => {
                         if let Some(c) = child.as_mut() {
                             let _ = c.kill().await;
                         }
@@ -536,6 +617,11 @@ async fn run_service(
                     let mut s = shared.lock().unwrap();
                     s.status = "stopped".into();
                     s.failures = 0;
+                    drop(s);
+                    if let Some(reply) = shutdown_reply.take() {
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
                 } else {
                     let (auto, policy, max_failures, backoff, stable) = {
                         let s = shared.lock().unwrap();
