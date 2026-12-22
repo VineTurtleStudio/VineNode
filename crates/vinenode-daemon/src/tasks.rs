@@ -21,6 +21,9 @@ pub struct DailyTask {
     /// 仅 restart 任务：重启前先做一次热备份
     #[serde(default)]
     pub backup_before_restart: bool,
+    /// 每周哪几天执行：1=周一 … 7=周日；空数组 = 每天
+    #[serde(default)]
+    pub weekdays: Vec<u8>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 上次触发的日期（YYYY-MM-DD），保证一天只触发一次
@@ -90,6 +93,9 @@ pub fn validate(tasks: &[DailyTask]) -> Result<(), String> {
         if t.announce_secs > 600 {
             return Err("重启公告提前量最多 600 秒".into());
         }
+        if t.weekdays.iter().any(|d| !(1..=7).contains(d)) {
+            return Err("星期设置不合法（1=周一 … 7=周日）".into());
+        }
     }
     Ok(())
 }
@@ -104,6 +110,11 @@ pub fn set(data_dir: &Path, id: &str, mut tasks: Vec<DailyTask>) -> Result<Vec<D
         if t.kind != "restart" {
             t.announce_secs = 0;
             t.backup_before_restart = false;
+        }
+        t.weekdays.sort_unstable();
+        t.weekdays.dedup();
+        if t.weekdays.len() >= 7 {
+            t.weekdays.clear();
         }
         if let Some(o) = old.iter().find(|o| o.id == t.id) {
             // 时间或类型改了就当新任务处理，当天允许再次触发

@@ -248,7 +248,10 @@ export default function App() {
               className="conn-ok"
               title={
                 daemon
-                  ? `vined v${daemon.version} · PID ${daemon.pid} · 已运行 ${fmtUptime(daemon.uptime_secs)} · ${daemon.running}/${daemon.services} 个服务在线\n数据目录：${daemon.data_dir}`
+                  ? `vined v${daemon.version} · PID ${daemon.pid} · 已运行 ${fmtUptime(daemon.uptime_secs)} · ${daemon.running}/${daemon.services} 个服务在线\n数据目录：${daemon.data_dir}` +
+                    (daemon.disk_free_bytes != null
+                      ? `\n数据目录磁盘剩余：${fmtBytes(daemon.disk_free_bytes)}${daemon.disk_total_bytes ? ` / 共 ${fmtBytes(daemon.disk_total_bytes)}` : ''}`
+                      : '')
                   : undefined
               }
             >
@@ -393,6 +396,13 @@ export default function App() {
                   <Stat label="常驻内存" value={selected.mem_bytes != null ? fmtBytes(selected.mem_bytes) : '—'} />
                   <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
                   <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
+                  {selected.kind === 'mc-java' && selected.tps && (
+                    <Stat
+                      className="stat-tps"
+                      label="TPS 1m / 5m / 15m"
+                      value={selected.tps.map((v) => v.toFixed(1)).join('/')}
+                    />
+                  )}
                   {selected.kind === 'mc-java' && (
                     <Stat
                       label="在线玩家"
@@ -576,9 +586,9 @@ export default function App() {
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, className }: { label: string; value: string; className?: string }) {
   return (
-    <div className="stat">
+    <div className={`stat${className ? ` ${className}` : ''}`}>
       <span className="stat-label">{label}</span>
       <span className="stat-value">{value}</span>
     </div>

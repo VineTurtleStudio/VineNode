@@ -9,6 +9,8 @@ export type DaemonInfo = {
   pipe: string;
   services: number;
   running: number;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
 };
 
 /** Windows 桌面通知（Toast），失败返回 false。 */
@@ -43,6 +45,7 @@ export type ServiceStatus = {
   log_file: string;
   port: number | null;
   mem_bytes: number | null;
+  tps?: [number, number, number] | null;
 };
 
 export type LogLine = { seq: number; text: string };
@@ -397,6 +400,7 @@ export type DailyTask = {
   command: string;
   announce_secs?: number;
   backup_before_restart?: boolean;
+  weekdays?: number[];
   enabled: boolean;
   last_fired?: string | null;
 };

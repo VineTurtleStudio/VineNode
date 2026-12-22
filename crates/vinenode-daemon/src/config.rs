@@ -534,7 +534,7 @@ pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Resul
         "previous": moved_to.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     }))
 }
-fn rcon_settings(cfg: &ServiceConfig) -> Option<(u16, String)> {
+pub fn rcon_settings(cfg: &ServiceConfig) -> Option<(u16, String)> {
     let f = PropertiesFile::read(&props_path(cfg)).ok()?;
     if f.get("enable-rcon").as_deref().map(|s| s.trim()) != Some("true") {
         return None;

@@ -2320,3 +2320,12 @@ input[type='checkbox'] {
 .task-row .task-announce-wrap > .task-desc { flex: 1 1 180px; min-width: 0; }
 .task-row .task-announce { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px; flex: 0 0 auto; }
 .task-row .task-announce input.txt { width: 64px; text-align: right; padding: 4px 6px; }
+
+/* 0.2.14 定时任务星期选择 + TPS 数值着色 */
+.task-row .task-weekdays { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.wd-chip { width: 24px; height: 24px; padding: 0; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.wd-chip:hover { border-color: rgba(52, 211, 153, 0.55); color: var(--text); }
+.wd-chip.on { background: rgba(52, 211, 153, 0.16); border-color: rgba(52, 211, 153, 0.55); color: #34d399; }
+.tps-low { color: #f87171; font-weight: 600; }
+.tps-mid { color: #fbbf24; }
+.stat.stat-tps .stat-value { white-space: nowrap; font-size: 13.5px; }

@@ -139,9 +139,9 @@ pub fn listener_pid(_port: u16) -> Option<u32> {
     None
 }
 
-/// 指定路径所在磁盘的剩余可用字节数（不存在时向上找最近的已存在目录）。
+/// 指定路径所在磁盘的 (剩余可用字节, 总字节)（路径不存在时向上找最近的已存在目录）。
 #[cfg(windows)]
-pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let mut probe = path.to_path_buf();
@@ -152,15 +152,21 @@ pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
     }
     let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut avail: u64 = 0;
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let mut total: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, std::ptr::null_mut()) };
     if ok != 0 {
-        Some(avail)
+        Some((avail, total))
     } else {
         None
     }
 }
 
 #[cfg(not(windows))]
-pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+pub fn disk_space(_path: &std::path::Path) -> Option<(u64, u64)> {
     None
+}
+
+/// 指定路径所在磁盘的剩余可用字节数。
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    disk_space(path).map(|(a, _)| a)
 }

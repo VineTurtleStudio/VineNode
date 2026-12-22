@@ -75,6 +75,8 @@ pub struct ServiceShared {
     pub backup: BackupSchedule,
     /// 每日定时任务（与 data/services/<id>/tasks.json 对应）
     pub tasks: Vec<crate::tasks::DailyTask>,
+    /// 最近一次 RCON `tps` 采样：(1 分钟, 5 分钟, 15 分钟)
+    pub tps: Option<(f64, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +95,9 @@ pub struct ServiceStatus {
     pub port: Option<u16>,
     /// 工作集字节数，取不到就是 None（服务未起或无权查询）
     pub mem_bytes: Option<u64>,
+    /// 最近一次 RCON 采样的 TPS（[1m, 5m, 15m]），没开 RCON 或没采到就是 None
+    #[serde(default)]
+    pub tps: Option<[f64; 3]>,
 }
 
 #[derive(Clone)]
@@ -125,6 +130,7 @@ impl ServiceHandle {
             log_file: s.log_path.display().to_string(),
             port: s.cfg.health.port,
             mem_bytes,
+            tps: s.tps.map(|(a, b, c)| [a, b, c]),
         }
     }
 
@@ -167,6 +173,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         log_path,
         backup: config_mod::load_schedule(data_dir, &cfg.id),
         tasks: crate::tasks::load(data_dir, &cfg.id),
+        tps: None,
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -545,6 +552,22 @@ async fn port_open(port: u16) -> bool {
     )
 }
 
+/// 解析 Paper/Spigot `tps` 命令的返回，例如：
+/// `TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0`（可能带 § 颜色符或 * 标记）。
+fn parse_tps(text: &str) -> Option<(f64, f64, f64)> {
+    let (_, rest) = text.split_once(':')?;
+    let clean: String = rest
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',' || *c == ' ' || *c == '-')
+        .collect();
+    let nums: Vec<f64> = clean.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+    if nums.len() >= 3 {
+        Some((nums[0], nums[1], nums[2]))
+    } else {
+        None
+    }
+}
+
 /// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
 fn countdown_marks(total: u64) -> Vec<u64> {
     let mut v = vec![total];
@@ -583,6 +606,9 @@ async fn run_service(
     let mut dead_since: Option<Instant> = None;
     // 带公告的定时重启：(重启时刻, 还没播报的倒计时秒数)
     let mut planned_restart: Option<(Instant, Vec<u64>)> = None;
+    // TPS 采样（MC + 开启 RCON）：上次采样时间、连续低 TPS 次数
+    let mut last_tps_probe: Option<Instant> = None;
+    let mut low_tps_streak: u32 = 0;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
@@ -886,6 +912,7 @@ async fn run_service(
                 { let mut s = shared.lock().unwrap();
                   s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone(), hint });
                   s.started_at = None;
+                  s.tps = None;
                 }
                 // seq is bumped by push_line; append the marker through it
                 push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
@@ -954,6 +981,7 @@ async fn run_service(
                             s.pid = None;
                             s.started_at = None;
                             s.failures = 0;
+                            s.tps = None;
                             s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
                             (uptime, s.auto_restart, cfg.restart.policy)
                         };
@@ -975,11 +1003,20 @@ async fn run_service(
                     let now_local = Local::now();
                     let hm = now_local.format("%H:%M").to_string();
                     let today = now_local.format("%Y-%m-%d").to_string();
+                    let weekday = {
+                        use chrono::Datelike;
+                        now_local.weekday().number_from_monday() as u8
+                    };
                     let due: Vec<crate::tasks::DailyTask> = {
                         let s = shared.lock().unwrap();
                         s.tasks
                             .iter()
-                            .filter(|t| t.enabled && t.time == hm && t.last_fired.as_deref() != Some(today.as_str()))
+                            .filter(|t| {
+                                t.enabled
+                                    && t.time == hm
+                                    && t.last_fired.as_deref() != Some(today.as_str())
+                                    && (t.weekdays.is_empty() || t.weekdays.contains(&weekday))
+                            })
                             .cloned()
                             .collect()
                     };
@@ -1147,6 +1184,51 @@ async fn run_service(
                             }
                             push_line(&shared, 3, "--- 定时重启：倒计时结束，开始重启服务 ---", false);
                             audit(&data_dir, &cfg.id, "scheduled restart: countdown finished");
+                        }
+                    }
+                }
+                // TPS 采样：MC 服务运行中且开了 RCON 时，每 60 秒发一次 `tps`（Paper/Spigot 命令）
+                if cfg.kind == vinenode_core::ServiceKind::McJava {
+                    let (can, rcon, tps_present) = {
+                        let s = shared.lock().unwrap();
+                        let can = (s.status == "running" || s.status == "external") && s.pid.is_some();
+                        (can, config_mod::rcon_settings(&s.cfg), s.tps.is_some())
+                    };
+                    if can {
+                        let due = last_tps_probe.map(|t| now_inst.duration_since(t) >= Duration::from_secs(60)).unwrap_or(true);
+                        if due {
+                            last_tps_probe = Some(now_inst);
+                            if let Some((port, pw)) = rcon {
+                                let res = tokio::task::spawn_blocking(move || crate::rcon::exec(port, &pw, "tps"))
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                if let Ok(text) = res {
+                                    if let Some(t) = parse_tps(&text) {
+                                        shared.lock().unwrap().tps = Some(t);
+                                        if t.0 < 12.0 {
+                                            low_tps_streak += 1;
+                                            if low_tps_streak == 3 {
+                                                push_line(
+                                                    &shared,
+                                                    3,
+                                                    &format!("--- 服务器主线程卡顿：最近 1 分钟 TPS 只有 {:.1}（连续 3 次采样低于 12），留意实体/红石/插件 ---", t.0),
+                                                    false,
+                                                );
+                                                log_daemon(&data_dir, &format!("{}: low tps 1m={:.1} for 3 samples", cfg.id, t.0));
+                                                audit(&data_dir, &cfg.id, &format!("low tps warning: 1m={:.1} 5m={:.1} 15m={:.1}", t.0, t.1, t.2));
+                                            }
+                                        } else {
+                                            low_tps_streak = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        last_tps_probe = None;
+                        low_tps_streak = 0;
+                        if tps_present {
+                            shared.lock().unwrap().tps = None;
                         }
                     }
                 }

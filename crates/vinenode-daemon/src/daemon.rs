@@ -729,6 +729,8 @@ impl Daemon {
                     "pipe": crate::protocol::pipe_name(),
                     "services": services.len(),
                     "running": running,
+                    "disk_free_bytes": crate::metrics::disk_space(&self.data_dir).map(|(a, _)| a),
+                    "disk_total_bytes": crate::metrics::disk_space(&self.data_dir).map(|(_, t)| t),
                 }))
             }
             Request::DdnsSync => {

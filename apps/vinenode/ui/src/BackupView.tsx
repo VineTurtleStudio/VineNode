@@ -55,7 +55,17 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     const used = new Set(taskDraft.map((t) => t.id));
     let n = 1;
     while (used.has(`t${n}`)) n++;
-    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', announce_secs: 60, backup_before_restart: false, enabled: true, last_fired: null }]);
+    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', announce_secs: 60, backup_before_restart: false, weekdays: [], enabled: true, last_fired: null }]);
+  };
+
+  // 星期 chips：空数组代表每天；点某一天切换，至少保留一天
+  const toggleWeekday = (i: number, d: number) => {
+    const t = taskDraft[i];
+    const cur = t.weekdays && t.weekdays.length > 0 ? t.weekdays : [1, 2, 3, 4, 5, 6, 7];
+    let next = cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d].sort((a, b) => a - b);
+    if (next.length === 0) return;
+    if (next.length === 7) next = [];
+    patchTask(i, { weekdays: next });
   };
 
   const patchTask = (i: number, patch: Partial<DailyTask>) => {
@@ -419,6 +429,23 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                   ) : (
                     <span className="task-desc hint">{kind?.hint}</span>
                   )}
+                  <span className="task-weekdays" title="只在选中的星期执行；全选等于每天">
+                    {['一', '二', '三', '四', '五', '六', '日'].map((label, idx) => {
+                      const d = idx + 1;
+                      const all = !t.weekdays || t.weekdays.length === 0;
+                      const on = all || t.weekdays!.includes(d);
+                      return (
+                        <button
+                          type="button"
+                          key={d}
+                          className={`wd-chip${on ? ' on' : ''}`}
+                          onClick={() => toggleWeekday(i, d)}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </span>
                   <button className="btn small danger" onClick={() => setTaskDraft(taskDraft.filter((_, idx) => idx !== i))}>
                     移除
                   </button>
