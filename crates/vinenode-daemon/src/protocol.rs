@@ -129,12 +129,17 @@ pub enum Request {
     NetworkApplyDns,
     DdnsSync,
     /// Offline push notification (webhook) settings stored in notify.toml.
-    /// 导出诊断包到 data/diag/xxx.zip
-    DiagnoseExport,
     NotifyConfig,
     SetNotifyConfig { patch: Value },
     /// Send a test message to the configured webhook (blocking, returns ok / error).
     NotifyTest { #[serde(default)] text: Option<String> },
+    /// 导出诊断包到 data/diag/xxx.zip
+    DiagnoseExport,
+    /// 全局设置（data/settings.toml）：旧备份复检、WebDAV 云备份等
+    GlobalSettings,
+    SetGlobalSettings { patch: Value },
+    /// 测试 WebDAV 连接（patch 里的字段先覆盖当前设置，方便保存前测）
+    CloudTest { #[serde(default)] patch: Option<Value> },
     /// Adopt a process that is already running outside VineNode (old daemon / watchdog / started by hand).
     /// The daemon only watches it (status / memory / logs); its stdio is not reattach-able.
     AdoptService { id: String, pid: u32 },

@@ -105,6 +105,10 @@ pub fn export(data_dir: &Path, services: Value, info: Value) -> Result<Value, St
         add(&mut zip, "network.toml", redact_toml(&text, &["api_token", "token", "secret"]).as_bytes())?;
         files += 1;
     }
+    if let Ok(text) = std::fs::read_to_string(data_dir.join("settings.toml")) {
+        add(&mut zip, "settings.toml", redact_toml(&text, &["cloud_password"]).as_bytes())?;
+        files += 1;
+    }
     if let Ok(text) = std::fs::read_to_string(data_dir.join("notify.toml")) {
         add(&mut zip, "notify.toml", redact_toml(&text, &["webhook_url"]).as_bytes())?;
         files += 1;

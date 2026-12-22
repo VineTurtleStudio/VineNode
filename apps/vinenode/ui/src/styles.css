@@ -2345,3 +2345,18 @@ input[type='checkbox'] {
 /* 0.2.16 侧栏批量启停 */
 .side-bulk { display: flex; gap: 6px; padding: 0 10px 8px; }
 .side-bulk .btn { flex: 1; justify-content: center; padding: 4px 6px; font-size: 12px; }
+/* ---------- 备份体积趋势 ---------- */
+.bk-trend { margin: 10px 0 14px; padding: 12px 14px; border: 1px solid var(--line, #2a3346); border-radius: 10px; background: rgba(255, 255, 255, 0.02); }
+.bk-trend-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.bk-trend-now { font-size: 13px; color: #dbe4f3; }
+.bk-trend-now .up { color: #f5c451; }
+.bk-trend-now .down { color: #7aa2ff; }
+.bk-trend-total { color: #8a97ad; }
+.bk-bars { display: flex; align-items: flex-end; gap: 6px; height: 54px; }
+.bk-bar { flex: 1; height: 100%; display: flex; align-items: flex-end; }
+.bk-bar i { display: block; width: 100%; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, #3ddc97, rgba(61, 220, 151, 0.35)); transition: filter 0.15s; }
+.bk-bar:hover i { filter: brightness(1.25); }
+.bk-bar.bad i { background: linear-gradient(180deg, #f87171, rgba(248, 113, 113, 0.35)); }
+/* 全局设置页底部操作条 */
+.settings-foot { display: flex; justify-content: flex-end; align-items: center; gap: 14px; padding: 4px 2px 18px; }
+.settings-foot .hint { margin-right: auto; }

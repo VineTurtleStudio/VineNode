@@ -44,6 +44,8 @@ impl Daemon {
         let _ = network::load_or_init(data_dir);
         // DDNS 定时自动同步（设置里开了 ddns_auto 才真正干活）
         network::ddns_auto_loop(data_dir.to_path_buf());
+        // 旧备份定时复检（settings.toml 里开了 backup_recheck_enabled 才干活）
+        crate::settings::recheck_loop(data_dir.to_path_buf());
         Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job(), started_at: Local::now() }
     }
 
@@ -377,6 +379,11 @@ impl Daemon {
                                 }
                                 Err(e) => v["offsite_error"] = json!(e),
                             }
+                        }
+                        match crate::settings::sync_cloud(&data_dir, &cfg.id, &file) {
+                            Ok(Some(u)) => v["cloud"] = json!(u),
+                            Ok(None) => {}
+                            Err(e) => v["cloud_error"] = json!(e),
                         }
                         Ok::<_, String>(v)
                     })
@@ -843,6 +850,30 @@ impl Daemon {
                     }
                     Ok(Err(e)) => Response::err(format!("发送失败：{e}")),
                     Err(e) => Response::err(format!("发送失败：{e}")),
+                }
+            }
+            Request::GlobalSettings => Response::ok(crate::settings::config_json(&self.data_dir)),
+            Request::SetGlobalSettings { patch } => match crate::settings::apply_patch(&self.data_dir, &patch) {
+                Ok(s) => {
+                    audit(
+                        &self.data_dir,
+                        "system",
+                        &format!(
+                            "global settings updated: recheck={} {}d cloud={} update_hours={}",
+                            s.backup_recheck_enabled, s.backup_recheck_days, s.cloud_enabled, s.update_check_hours
+                        ),
+                    );
+                    Response::ok(crate::settings::config_json(&self.data_dir))
+                }
+                Err(e) => Response::err(e),
+            },
+            Request::CloudTest { patch } => {
+                let data_dir = self.data_dir.clone();
+                let p = patch.unwrap_or(serde_json::Value::Null);
+                match tokio::task::spawn_blocking(move || crate::settings::test_cloud(&data_dir, &p)).await {
+                    Ok(Ok(msg)) => Response::ok(json!({"message": msg})),
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("测试失败：{e}")),
                 }
             }
             Request::Shutdown => {

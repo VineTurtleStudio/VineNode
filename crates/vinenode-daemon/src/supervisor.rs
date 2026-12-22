@@ -695,6 +695,18 @@ fn notify_event(data_dir: &Path, title: &str, body: &str) {
     crate::notify::event(data_dir, title, body);
 }
 
+/// 云备份上传（WebDAV）：返回写进日志的短句；没开返回空串，失败记 vined.log。
+fn cloud_note(data_dir: &Path, id: &str, file: &str) -> String {
+    match crate::settings::sync_cloud(data_dir, id, file) {
+        Ok(Some(u)) => format!("，云端已上传 {u}"),
+        Ok(None) => String::new(),
+        Err(e) => {
+            log_daemon(data_dir, &format!("{id}: cloud upload failed: {e}"));
+            format!("，云端上传失败：{e}")
+        }
+    }
+}
+
 /// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
 fn countdown_marks(total: u64) -> Vec<u64> {
     let mut v = vec![total];
@@ -1254,7 +1266,8 @@ async fn run_service(
                                                     Ok(None) => String::new(),
                                                     Err(e) => format!("，异地副本失败：{e}"),
                                                 };
-                                                push_line(&shared, 3, &format!("--- 重启前备份完成：{}（{} 字节{off}）---", file, v["bytes"]), false);
+                                                let cloud = cloud_note(&data_dir, &cfg.id, &file);
+                                                push_line(&shared, 3, &format!("--- 重启前备份完成：{}（{} 字节{off}{cloud}）---", file, v["bytes"]), false);
                                                 audit(&data_dir, &cfg.id, &format!("pre-restart backup: {file} hot={}", v["hot"]));
                                             }
                                             Err(e) => {
@@ -1314,6 +1327,7 @@ async fn run_service(
                                         format!("，异地副本失败：{e}")
                                     }
                                 };
+                                let cloud = cloud_note(&data_dir, &cfg.id, &file);
                                 let flush = if v["hot"].as_bool() == Some(true) {
                                     "，已 RCON 刷盘".to_string()
                                 } else if let Some(n) = v["note"].as_str() {
@@ -1322,8 +1336,8 @@ async fn run_service(
                                     String::new()
                                 };
                                 let worlds = v["worlds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default();
-                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节，含 {worlds}{flush}{extra}{off}）---", file, v["bytes"]), false);
-                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {file} worlds={worlds} hot={} offsite={}", v["hot"], !off.is_empty()));
+                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节，含 {worlds}{flush}{extra}{off}{cloud}）---", file, v["bytes"]), false);
+                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {file} worlds={worlds} hot={} offsite={} cloud={}", v["hot"], !off.is_empty(), !cloud.is_empty()));
                             }
                             Err(e) => {
                                 push_line(&shared, 3, &format!("--- 定时备份失败：{e} ---"), false);

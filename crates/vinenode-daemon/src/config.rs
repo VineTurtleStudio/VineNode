@@ -253,6 +253,13 @@ pub fn list_backups(data_dir: &Path, id: &str) -> Value {
             }));
         }
     }
+    let vmap = load_verify_map(data_dir, id);
+    for it in items.iter_mut() {
+        let name = it["file"].as_str().unwrap_or("").to_string();
+        if let Some(v) = vmap.get(&name) {
+            it["verify"] = v.clone();
+        }
+    }
     items.sort_by(|a, b| b["file"].as_str().cmp(&a["file"].as_str()));
     json!({ "dir": dir.display().to_string(), "items": items })
 }
@@ -382,6 +389,7 @@ pub fn create_backup(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, Stri
     let check = verify_zip_file(&path, &file_name);
     let verified = check["ok"].as_bool() == Some(true);
     let verify_problems = check["problems"].clone();
+    record_verify(data_dir, &cfg.id, &file_name, verified, &verify_problems);
     Ok(json!({
         "file": file_name,
         "bytes": bytes,
@@ -391,6 +399,45 @@ pub fn create_backup(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, Stri
         "verified": verified,
         "verify_problems": verify_problems,
     }))
+}
+
+// ---------- 校验记录（data/services/<id>/verify.json） ----------
+
+fn verify_map_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("services").join(id).join("verify.json")
+}
+
+/// 读取某服务的备份校验记录：文件名 → { ok, problems, ts, at }
+pub fn load_verify_map(data_dir: &Path, id: &str) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(verify_map_path(data_dir, id))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// 记下一次校验结果（手动校验、备份后自动校验、定时复检都会写这里），顺手清掉已不存在的备份条目。
+pub fn record_verify(data_dir: &Path, id: &str, file: &str, ok: bool, problems: &serde_json::Value) {
+    let dir = backup_dir(data_dir, id);
+    let mut map = load_verify_map(data_dir, id);
+    map.retain(|name, _| dir.join(name).is_file());
+    let now = chrono::Local::now();
+    map.insert(
+        file.to_string(),
+        json!({
+            "ok": ok,
+            "problems": problems.clone(),
+            "ts": now.timestamp(),
+            "at": now.to_rfc3339(),
+        }),
+    );
+    let path = verify_map_path(data_dir, id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 fn extract_zip(src: &Path, dest: &Path) -> Result<(), String> {
@@ -1003,7 +1050,9 @@ pub fn verify_backup(data_dir: &Path, id: &str, file: &str) -> Result<Value, Str
     if !path.is_file() {
         return Err(format!("备份不存在：{file}"));
     }
-    Ok(verify_zip_file(&path, file))
+    let v = verify_zip_file(&path, file);
+    record_verify(data_dir, id, file, v["ok"].as_bool() == Some(true), &v["problems"]);
+    Ok(v)
 }
 
 /// 列出异地副本目录里的世界备份（只认 world-*.zip）。

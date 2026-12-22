@@ -11,5 +11,6 @@ pub mod owned;
 pub mod players;
 pub mod protocol;
 pub mod rcon;
+pub mod settings;
 pub mod supervisor;
 pub mod tasks;

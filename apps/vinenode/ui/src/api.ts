@@ -254,6 +254,9 @@ export const api = {
   setNotifyConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-notify-config', patch }),
   notifyTest: (text?: string) => vn({ cmd: 'notify-test', text }),
   diagnoseExport: () => vn({ cmd: 'diagnose-export' }),
+  globalSettings: () => vn({ cmd: 'global-settings' }),
+  setGlobalSettings: (patch: Record<string, unknown>) => vn({ cmd: 'set-global-settings', patch }),
+  cloudTest: (patch: Record<string, unknown> = {}) => vn({ cmd: 'cloud-test', patch }),
   adoptService: (id: string, pid: number) => vn({ cmd: 'adopt-service', id, pid }),
   releaseAdopt: (id: string) => vn({ cmd: 'release-adopt', id }),
 };
@@ -292,6 +295,18 @@ export type BuilderJob = {
   started_at: string | null;
   finished_at: string | null;
   service_id: string | null;
+};
+
+export type GlobalSettings = {
+  backup_recheck_enabled: boolean;
+  backup_recheck_days: number;
+  cloud_enabled: boolean;
+  cloud_url: string;
+  cloud_username: string;
+  cloud_password: string;
+  cloud_password_set?: boolean;
+  cloud_keep: number;
+  update_check_hours: number;
 };
 
 export type NotifyConfig = { enabled: boolean; webhook_url: string; webhook_kind: string; notify_players: boolean };
@@ -433,6 +448,8 @@ export type BackupResult = {
   note?: string;
   offsite?: string;
   offsite_error?: string;
+  cloud?: string;
+  cloud_error?: string;
   verified?: boolean;
   verify_problems?: string[];
 };
@@ -441,7 +458,8 @@ export type WorldsData = { workdir: string; main: string; items: WorldItem[] };
 export type AddonUpdateItem = { file: string; project_id: string; version: string; latest_file: string };
 export type AddonUpdatesData = { loader: string; kind: string; mc_version: string | null; updates: AddonUpdateItem[] };
 
-export type BackupItem = { file: string; bytes: number; modified: string | null };
+export type BackupVerifyRecord = { ok: boolean; problems: string[]; ts: number; at: string };
+export type BackupItem = { file: string; bytes: number; modified: string | null; verify?: BackupVerifyRecord | null };
 export type BackupsData = { dir: string; items: BackupItem[] };
 export type BackupVerify = { file: string; ok: boolean; problems: string[]; files: number; uncompressed_bytes?: number; meta?: boolean; worlds?: string[]; configs?: string[] };
 export type OffsiteData = { dir: string | null; items: BackupItem[] };

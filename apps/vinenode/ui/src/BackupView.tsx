@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupResult, BackupSchedule, BackupsData, BackupVerify, DailyTask, fmtBytes, getRconConfig, LeftoversData, OffsiteData, RconConfig, ServiceStatus, WorldsData } from './api';
+import { api, BackupItem, BackupResult, BackupSchedule, BackupsData, BackupVerify, DailyTask, fmtBytes, getRconConfig, LeftoversData, OffsiteData, RconConfig, ServiceStatus, WorldsData } from './api';
 
 const TASK_KINDS: { id: DailyTask['kind']; label: string; hint: string }[] = [
   { id: 'restart', label: '重启服务', hint: '优雅停止后重新启动（连接中的玩家会重连）；可提前在游戏内倒计时公告' },
@@ -184,6 +184,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     else if (r.note) parts.push(r.note);
     if (r.offsite) parts.push(`异地副本已写入 ${r.offsite}`);
     else if (r.offsite_error) parts.push(`异地副本失败：${r.offsite_error}`);
+    if (r.cloud) parts.push(`云端已上传 ${r.cloud}`);
+    else if (r.cloud_error) parts.push(`云端上传失败：${r.cloud_error}`);
     if (r.verified === true) parts.push('已自动校验通过');
     else if (r.verified === false) parts.push(`自动校验未通过：${(r.verify_problems ?? []).join('；') || '原因未知'}`);
     onNotice(parts.join('；'));
@@ -561,6 +563,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
           </button>
         </div>
         {data && data.items.length === 0 && <div className="empty">还没有备份。</div>}
+        {data && data.items.length > 1 && <BackupSizeTrend items={data.items} />}
         {data && data.items.length > 0 && (
           <table className="tbl">
             <thead>
@@ -578,6 +581,13 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                     {b.file}
                     {verifyMap[b.file] && (
                       <div className={`verify-res ${verifyMap[b.file].ok ? 'ok' : 'bad'}`}>{verifyMap[b.file].text}</div>
+                    )}
+                    {!verifyMap[b.file] && b.verify && (
+                      <div className={`verify-res ${b.verify.ok ? 'ok' : 'bad'}`}>
+                        {b.verify.ok
+                          ? `上次校验：通过 · ${new Date(b.verify.ts * 1000).toLocaleString()}`
+                          : `上次校验未通过（${new Date(b.verify.ts * 1000).toLocaleString()}）：${(b.verify.problems ?? []).join('；') || '原因未知'}`}
+                      </div>
                     )}
                   </td>
                   <td>{fmtBytes(b.bytes)}</td>
@@ -782,6 +792,40 @@ export default function BackupView({ service, onNotice, ask }: Props) {
           </div>
         )}
       </section>
+    </div>
+  );
+}
+
+/** 备份体积趋势：最近 12 份备份的大小柱状图（由旧到新），一眼看出世界是不是在膨胀或突然变小。 */
+function BackupSizeTrend({ items }: { items: BackupItem[] }) {
+  const pts = [...items].slice(0, 12).reverse();
+  if (pts.length < 2) return null;
+  const max = Math.max(...pts.map((p) => p.bytes)) || 1;
+  const total = pts.reduce((a, b) => a + b.bytes, 0);
+  const latest = pts[pts.length - 1];
+  const prev = pts[pts.length - 2];
+  const delta = prev && prev.bytes > 0 ? Math.round(((latest.bytes - prev.bytes) / prev.bytes) * 100) : null;
+  return (
+    <div className="bk-trend">
+      <div className="bk-trend-head">
+        <span className="stat-label">备份体积趋势 · 最近 {pts.length} 份</span>
+        <span className="bk-trend-now">
+          最新 {fmtBytes(latest.bytes)}
+          {delta != null && delta !== 0 && <span className={delta > 0 ? 'up' : 'down'}>{delta > 0 ? ` ↑${delta}%` : ` ↓${Math.abs(delta)}%`}</span>}
+          <span className="bk-trend-total"> · 合计 {fmtBytes(total)}</span>
+        </span>
+      </div>
+      <div className="bk-bars">
+        {pts.map((p) => (
+          <div
+            key={p.file}
+            className={`bk-bar ${p.verify && !p.verify.ok ? 'bad' : ''}`}
+            title={`${p.file}\n${fmtBytes(p.bytes)}${p.modified ? ' · ' + new Date(p.modified).toLocaleString() : ''}${p.verify ? (p.verify.ok ? '\n上次校验：通过' : '\n上次校验：未通过') : ''}`}
+          >
+            <i style={{ height: `${Math.max(8, Math.round((p.bytes / max) * 100))}%` }} />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
