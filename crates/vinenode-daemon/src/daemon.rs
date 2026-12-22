@@ -41,6 +41,8 @@ impl Daemon {
         }
         // make sure network settings file exists (imports legacy ddns config on first run)
         let _ = network::load_or_init(data_dir);
+        // DDNS 定时自动同步（设置里开了 ddns_auto 才真正干活）
+        network::ddns_auto_loop(data_dir.to_path_buf());
         Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job(), started_at: Local::now() }
     }
 

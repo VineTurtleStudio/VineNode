@@ -378,12 +378,18 @@ pub fn create_backup(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, Stri
         }
     };
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    // 打包完立即自检一遍：解压核对 CRC + 清单里的世界/配置是否齐全
+    let check = verify_zip_file(&path, &file_name);
+    let verified = check["ok"].as_bool() == Some(true);
+    let verify_problems = check["problems"].clone();
     Ok(json!({
         "file": file_name,
         "bytes": bytes,
         "files": files,
         "worlds": worlds.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "configs": configs,
+        "verified": verified,
+        "verify_problems": verify_problems,
     }))
 }
 

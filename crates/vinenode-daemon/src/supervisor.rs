@@ -79,6 +79,8 @@ pub struct ServiceShared {
     pub tps: Option<(f64, f64, f64)>,
     /// 最近 1 小时的资源采样（每 10 秒一个点）
     pub history: Vec<HistoryPoint>,
+    /// 最近一次 RCON `list` 拿到的在线玩家数
+    pub players_now: Option<u32>,
 }
 
 /// 趋势曲线的一个采样点
@@ -90,6 +92,9 @@ pub struct HistoryPoint {
     pub mem_bytes: Option<u64>,
     /// 1 分钟 TPS（仅 MC + RCON）
     pub tps: Option<f64>,
+    /// 在线玩家数（仅 MC + RCON，60 秒更新一次）
+    #[serde(default)]
+    pub players: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +193,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         tasks: crate::tasks::load(data_dir, &cfg.id),
         tps: None,
         history: Vec::new(),
+        players_now: None,
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -364,7 +370,7 @@ fn push_line(shared: &Shared, stream: u8, text: &str, detect_startup: bool) {
     }
 }
 
-fn log_daemon(data_dir: &Path, msg: &str) {
+pub fn log_daemon(data_dir: &Path, msg: &str) {
     let dir = data_dir.join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -580,6 +586,14 @@ fn parse_tps(text: &str) -> Option<(f64, f64, f64)> {
     } else {
         None
     }
+}
+
+/// 从 RCON `list` 的返回里解析在线人数，例如 `There are 3 of a max of 20 players online: a, b, c`。
+fn parse_list_count(text: &str) -> Option<u32> {
+    let idx = text.find("There are ")?;
+    let rest = &text[idx + "There are ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
 }
 
 /// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
@@ -928,7 +942,7 @@ async fn run_service(
                 { let mut s = shared.lock().unwrap();
                   s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone(), hint });
                   s.started_at = None;
-                  s.tps = None; s.history.clear();
+                  s.tps = None; s.history.clear(); s.players_now = None;
                 }
                 // seq is bumped by push_line; append the marker through it
                 push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
@@ -997,7 +1011,7 @@ async fn run_service(
                             s.pid = None;
                             s.started_at = None;
                             s.failures = 0;
-                            s.tps = None; s.history.clear();
+                            s.tps = None; s.history.clear(); s.players_now = None;
                             s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
                             (uptime, s.auto_restart, cfg.restart.policy)
                         };
@@ -1216,7 +1230,8 @@ async fn run_service(
                             let mem = pid_opt.and_then(crate::metrics::rss_bytes);
                             let mut s = shared.lock().unwrap();
                             let tps1 = s.tps.map(|t| t.0);
-                            s.history.push(HistoryPoint { ts: Local::now().timestamp(), mem_bytes: mem, tps: tps1 });
+                            let players = s.players_now;
+                            s.history.push(HistoryPoint { ts: Local::now().timestamp(), mem_bytes: mem, tps: tps1, players });
                             if s.history.len() > 360 {
                                 let excess = s.history.len() - 360;
                                 s.history.drain(0..excess);
@@ -1236,6 +1251,13 @@ async fn run_service(
                         if due {
                             last_tps_probe = Some(now_inst);
                             if let Some((port, pw)) = rcon {
+                                // 顺手用 RCON `list` 拿在线人数（"There are 3 of a max of 20 players online: ..."）
+                                let pw2 = pw.clone();
+                                if let Ok(list_text) = tokio::task::spawn_blocking(move || crate::rcon::exec(port, &pw2, "list")).await.unwrap_or_else(|e| Err(format!("task failed: {e}"))) {
+                                    if let Some(n) = parse_list_count(&list_text) {
+                                        shared.lock().unwrap().players_now = Some(n);
+                                    }
+                                }
                                 let res = tokio::task::spawn_blocking(move || crate::rcon::exec(port, &pw, "tps"))
                                     .await
                                     .unwrap_or_else(|e| Err(format!("task failed: {e}")));

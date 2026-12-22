@@ -663,10 +663,13 @@ function TrendStrip({ service }: { service: ServiceStatus }) {
 
   const memPts = hist.filter((p) => p.mem_bytes != null).map((p) => p.mem_bytes as number);
   const tpsPts = hist.filter((p) => p.tps != null).map((p) => p.tps as number);
+  const playerPts = hist.filter((p) => p.players != null).map((p) => p.players as number);
   const hasTps = service.kind === 'mc-java' && tpsPts.length > 0;
-  if (memPts.length < 2 && tpsPts.length < 2) return null;
+  const hasPlayers = service.kind === 'mc-java' && playerPts.length > 0;
+  if (memPts.length < 2 && tpsPts.length < 2 && playerPts.length < 2) return null;
   const memLast = memPts.length > 0 ? memPts[memPts.length - 1] : null;
   const tpsLast = tpsPts.length > 0 ? tpsPts[tpsPts.length - 1] : null;
+  const playersLast = playerPts.length > 0 ? playerPts[playerPts.length - 1] : null;
   return (
     <div className="trend-strip">
       {memPts.length >= 2 && (
@@ -685,6 +688,15 @@ function TrendStrip({ service }: { service: ServiceStatus }) {
             <span className="trend-now">{tpsLast != null ? tpsLast.toFixed(1) : '—'}</span>
           </div>
           <Sparkline values={tpsPts} stroke="#34d399" fill="rgba(52, 211, 153, 0.16)" min={Math.min(10, Math.min(...tpsPts))} max={20} />
+        </div>
+      )}
+      {hasPlayers && (
+        <div className="trend-card">
+          <div className="trend-head">
+            <span className="stat-label">玩家数趋势 · 最近 {(playerPts.length * 10 / 60).toFixed(0) || 1} 分钟</span>
+            <span className="trend-now">{playersLast != null ? `${playersLast} 人` : '—'}</span>
+          </div>
+          <Sparkline values={playerPts} stroke="#fbbf24" fill="rgba(251, 191, 36, 0.16)" min={0} />
         </div>
       )}
     </div>

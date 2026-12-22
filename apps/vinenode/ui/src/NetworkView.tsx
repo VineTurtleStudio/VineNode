@@ -14,6 +14,8 @@ const EMPTY_DRAFT: NetworkConfig = {
   tunnel_id: 0,
   local_port: 25565,
   ddns_record: '',
+  ddns_auto: false,
+  ddns_interval_mins: 10,
 };
 
 function Badge({ ok, warn, children }: { ok: boolean; warn?: boolean; children: ReactNode }) {
@@ -281,6 +283,7 @@ export default function NetworkView({ onNotice }: Props) {
             <div className="status-item">
               <div className="status-head">
                 <span className="status-name">DDNS（A 记录）</span>
+                {cfg?.ddns_auto && <Badge ok>自动同步 · 每 {cfg.ddns_interval_mins} 分钟</Badge>}
                 {ddns && ddns.record_ip == null && <Badge ok={false} warn>未设置</Badge>}
                 {ddns && ddns.record_ip != null && ddns.match && <Badge ok>一致</Badge>}
                 {ddns && ddns.record_ip != null && !ddns.match && <Badge ok={false}>不一致</Badge>}
@@ -429,6 +432,28 @@ export default function NetworkView({ onNotice }: Props) {
             <label>DDNS 记录名</label>
             <input className="txt" type="text" value={draft.ddns_record} onChange={(e) => setDraft({ ...draft, ddns_record: e.target.value })} />
             <span className="hint">同步 A 记录时使用的名字，默认与玩家连接的域名相同</span>
+          </div>
+          <div className="field">
+            <label>DDNS 自动同步</label>
+            <label className="chk">
+              <input type="checkbox" checked={draft.ddns_auto} onChange={(e) => setDraft({ ...draft, ddns_auto: e.target.checked })} />
+              <span>{draft.ddns_auto ? `开启，每 ${draft.ddns_interval_mins} 分钟检查一次` : '关闭（只能手动点同步）'}</span>
+            </label>
+            <span className="hint">守护后台定时比对公网 IP，只有 IP 变了才去改 Cloudflare 的 A 记录，并写入审计日志</span>
+          </div>
+          <div className="field">
+            <label>自动同步间隔（分钟）</label>
+            <input
+              className="txt"
+              type="text"
+              inputMode="numeric"
+              value={draft.ddns_interval_mins}
+              onChange={(e) => {
+                const n = parseInt(e.target.value.replace(/[^0-9]/g, ''), 10);
+                setDraft({ ...draft, ddns_interval_mins: Number.isFinite(n) ? Math.min(1440, n) : 1 });
+              }}
+            />
+            <span className="hint">1–1440 分钟，默认 10 分钟；宽带重拨换 IP 后最多这么久自动修正</span>
           </div>
         </div>
         <div className="card-foot">

@@ -184,6 +184,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     else if (r.note) parts.push(r.note);
     if (r.offsite) parts.push(`异地副本已写入 ${r.offsite}`);
     else if (r.offsite_error) parts.push(`异地副本失败：${r.offsite_error}`);
+    if (r.verified === true) parts.push('已自动校验通过');
+    else if (r.verified === false) parts.push(`自动校验未通过：${(r.verify_problems ?? []).join('；') || '原因未知'}`);
     onNotice(parts.join('；'));
     await load();
   };

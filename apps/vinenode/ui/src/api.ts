@@ -296,6 +296,8 @@ export type NetworkConfig = {
   tunnel_id: number;
   local_port: number;
   ddns_record: string;
+  ddns_auto: boolean;
+  ddns_interval_mins: number;
 };
 
 export type DnsRecord = {
@@ -420,6 +422,8 @@ export type BackupResult = {
   note?: string;
   offsite?: string;
   offsite_error?: string;
+  verified?: boolean;
+  verify_problems?: string[];
 };
 export type WorldItem = { name: string; is_main: boolean; bytes: number; modified: string | null };
 export type WorldsData = { workdir: string; main: string; items: WorldItem[] };
@@ -432,7 +436,7 @@ export type BackupVerify = { file: string; ok: boolean; problems: string[]; file
 export type OffsiteData = { dir: string | null; items: BackupItem[] };
 export type LeftoverItem = { name: string; is_dir: boolean; bytes: number; modified: string | null };
 export type LeftoversData = { workdir: string; items: LeftoverItem[]; total_bytes: number };
-export type HistoryPoint = { ts: number; mem_bytes: number | null; tps: number | null };
+export type HistoryPoint = { ts: number; mem_bytes: number | null; tps: number | null; players?: number | null };
 export type HistoryData = { id: string; interval_secs: number; keep: number; points: HistoryPoint[] };
 
 export function fmtBytes(n: number): string {

@@ -32,6 +32,10 @@ pub struct NetworkConfig {
     pub local_port: u16,
     /// 需要 DDNS 同步的 A 记录名
     pub ddns_record: String,
+    /// 守护后台定时比对公网 IP 并自动更新 A 记录
+    pub ddns_auto: bool,
+    /// 自动同步间隔（分钟，1–1440）
+    pub ddns_interval_mins: u64,
 }
 
 impl Default for NetworkConfig {
@@ -47,6 +51,8 @@ impl Default for NetworkConfig {
             tunnel_id: 0,
             local_port: 25565,
             ddns_record: "mc.grapeleafi.top".into(),
+            ddns_auto: false,
+            ddns_interval_mins: 10,
         }
     }
 }
@@ -115,6 +121,17 @@ pub fn apply_patch(data_dir: &Path, patch: &Value) -> Result<NetworkConfig, Stri
             "srv_name" => cfg.srv_name = s(),
             "srv_target" => cfg.srv_target = s(),
             "ddns_record" => cfg.ddns_record = s(),
+            "ddns_auto" => cfg.ddns_auto = v.as_bool().unwrap_or_else(|| v.as_str().map(|x| x == "true" || x == "1").unwrap_or(false)),
+            "ddns_interval_mins" => {
+                let n = v
+                    .as_u64()
+                    .or_else(|| v.as_str().and_then(|x| x.trim().parse::<u64>().ok()))
+                    .ok_or("ddns_interval_mins 非法")?;
+                if !(1..=1440).contains(&n) {
+                    return Err("自动同步间隔必须在 1–1440 分钟之间".into());
+                }
+                cfg.ddns_interval_mins = n;
+            }
             "srv_port" => cfg.srv_port = v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| v.as_str().and_then(|x| x.trim().parse().ok())).ok_or("srv_port 非法")?,
             "local_port" => cfg.local_port = v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| v.as_str().and_then(|x| x.trim().parse().ok())).ok_or("local_port 非法")?,
             "tunnel_id" => cfg.tunnel_id = v.as_u64().or_else(|| v.as_str().and_then(|x| x.trim().parse().ok())).ok_or("tunnel_id 非法")?,
@@ -460,4 +477,38 @@ pub fn ddns_sync(data_dir: &Path) -> Result<Value, String> {
             Ok(json!({"changed": true, "created": true, "ip": ip, "record": target, "record_id": created["result"]["id"], "message": format!("已新建 A 记录指向 {ip}")}))
         }
     }
+}
+// ---------- DDNS 自动同步（守护后台） ----------
+
+/// 守护启动时拉起：每 30 秒看一次设置，到了间隔就比对公网 IP，变了才更新 Cloudflare 的 A 记录。
+pub fn ddns_auto_loop(data_dir: PathBuf) {
+    tokio::spawn(async move {
+        let mut last: Option<std::time::Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let cfg = load_or_init(&data_dir);
+            if !cfg.ddns_auto || cfg.api_token.trim().is_empty() || cfg.zone_id.trim().is_empty() || cfg.ddns_record.trim().is_empty() {
+                last = None;
+                continue;
+            }
+            let interval = Duration::from_secs(cfg.ddns_interval_mins.clamp(1, 1440) * 60);
+            if last.map(|t| t.elapsed() >= interval).unwrap_or(true) {
+                last = Some(std::time::Instant::now());
+                let dir = data_dir.clone();
+                let res = tokio::task::spawn_blocking(move || ddns_sync(&dir)).await.unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                match res {
+                    Ok(v) => {
+                        if v["changed"].as_bool() == Some(true) {
+                            let msg = v["message"].as_str().unwrap_or("").to_string();
+                            crate::supervisor::log_daemon(&data_dir, &format!("[ddns] 公网 IP 变化，已自动同步：{msg}"));
+                            crate::supervisor::audit(&data_dir, "network", &format!("ddns auto sync: {msg}"));
+                        }
+                    }
+                    Err(e) => {
+                        crate::supervisor::log_daemon(&data_dir, &format!("[ddns] 自动同步失败：{e}"));
+                    }
+                }
+            }
+        }
+    });
 }
