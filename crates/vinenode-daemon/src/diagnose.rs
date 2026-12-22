@@ -86,7 +86,7 @@ pub fn export(data_dir: &Path, services: Value, info: Value) -> Result<Value, St
             .collect();
         ids.sort();
         for id in ids {
-            for f in ["service.toml", "backup.json", "tasks.json", "owned.json"] {
+            for f in ["service.toml", "backup.json", "tasks.json", "owned.json", "updates.json", "applied.json", "verify.json"] {
                 let p = data_dir.join("services").join(&id).join(f);
                 if let Ok(text) = std::fs::read_to_string(&p) {
                     add(&mut zip, &format!("services/{id}/{f}"), text.as_bytes())?;

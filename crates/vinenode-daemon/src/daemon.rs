@@ -46,6 +46,8 @@ impl Daemon {
         network::ddns_auto_loop(data_dir.to_path_buf());
         // 旧备份定时复检（settings.toml 里开了 backup_recheck_enabled 才干活）
         crate::settings::recheck_loop(data_dir.to_path_buf());
+        // 定时更新检测（settings.toml 的 update_check_hours，0 = 关闭）
+        crate::updates::auto_loop(data_dir.to_path_buf());
         Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job(), started_at: Local::now() }
     }
 
@@ -853,6 +855,62 @@ impl Daemon {
                 }
             }
             Request::GlobalSettings => Response::ok(crate::settings::config_json(&self.data_dir)),
+            Request::UpdateCached { id } => match self.cfg_of(&id) {
+                Some(_) => Response::ok(json!({ "id": id, "cached": crate::updates::cached(&self.data_dir, &id) })),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::UpdateCheck { id } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    let data_dir = self.data_dir.clone();
+                    let sid = id.clone();
+                    match tokio::task::spawn_blocking(move || crate::updates::check_all(&data_dir, &cfg)).await {
+                        Ok(v) => {
+                            let srv = if v["server"]["update_available"].as_bool() == Some(true) { "server-update" } else { "server-ok" };
+                            let addons = v["addons"]["updates"].as_array().map(|a| a.len()).unwrap_or(0);
+                            audit(&self.data_dir, &sid, &format!("update check: {srv} addons={addons}"));
+                            let _ = crate::updates::save_cache(&self.data_dir, &sid, &v);
+                            Response::ok(v)
+                        }
+                        Err(e) => Response::err(format!("检测失败：{e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::UpdateApply { id } => match self.find(&id) {
+                Some(h) => {
+                    if h.is_running() {
+                        return Response::err("请先停止服务再更新服务端 jar（替换文件需要没有进程占用）");
+                    }
+                    let cfg = h.shared.lock().unwrap().cfg.clone();
+                    let data_dir = self.data_dir.clone();
+                    let sid = id.clone();
+                    match tokio::task::spawn_blocking(move || crate::updates::apply_server_update(&data_dir, &cfg)).await {
+                        Ok(Ok(v)) => {
+                            audit(
+                                &self.data_dir,
+                                &sid,
+                                &format!("server update applied: {} -> {} (backup {})", v["old_label"], v["new_label"], v["backup"]),
+                            );
+                            // 更新后刷新缓存，避免界面还显示旧的「可更新」
+                            let _ = tokio::task::spawn_blocking({
+                                let data_dir = self.data_dir.clone();
+                                let sid = sid.clone();
+                                move || {
+                                    if let Some(cfg) = vinenode_core::load_services(&data_dir).into_iter().filter_map(|x| x.ok()).find(|c| c.id == sid) {
+                                        let v = crate::updates::check_all(&data_dir, &cfg);
+                                        let _ = crate::updates::save_cache(&data_dir, &sid, &v);
+                                    }
+                                }
+                            })
+                            .await;
+                            Response::ok(v)
+                        }
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("更新失败：{e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
             Request::SetGlobalSettings { patch } => match crate::settings::apply_patch(&self.data_dir, &patch) {
                 Ok(s) => {
                     audit(

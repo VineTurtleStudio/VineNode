@@ -10,8 +10,9 @@ import NotifyView from './NotifyView';
 import SettingsView from './SettingsView';
 import PlayersView from './PlayersView';
 import AddonsView from './AddonsView';
+import UpdatesView from './UpdatesView';
 
-type Tab = 'terminal' | 'players' | 'addons' | 'config' | 'backup';
+type Tab = 'terminal' | 'players' | 'addons' | 'updates' | 'config' | 'backup';
 type View = 'service' | 'logs' | 'create' | 'network' | 'notify' | 'settings';
 
 type Dialog = {
@@ -180,7 +181,7 @@ export default function App() {
 
   // 选中的服务不是 MC 时，玩家页签自动退回终端
   useEffect(() => {
-    if ((tab === 'players' || tab === 'addons') && selKind !== 'mc-java') setTab('terminal');
+    if ((tab === 'players' || tab === 'addons' || tab === 'updates') && selKind !== 'mc-java') setTab('terminal');
   }, [tab, selKind]);
 
   const askStart = async (s: ServiceStatus) => {
@@ -600,7 +601,7 @@ export default function App() {
                 {(
                   ([
                     ['terminal', '终端'],
-                    ...(selected.kind === 'mc-java' ? ([['players', '玩家'], ['addons', '插件']] as [Tab, string][]) : []),
+                    ...(selected.kind === 'mc-java' ? ([['players', '玩家'], ['addons', '插件'], ['updates', '更新']] as [Tab, string][]) : []),
                     ['config', '配置'],
                     ['backup', '备份'],
                   ] as [Tab, string][])
@@ -630,6 +631,11 @@ export default function App() {
               {tab === 'addons' && selected.kind === 'mc-java' && (
                 <section className="page-wrap">
                   <AddonsView key={selected.id} service={selected} onNotice={toast} ask={setDialog} onChanged={() => void tick()} />
+                </section>
+              )}
+              {tab === 'updates' && selected.kind === 'mc-java' && (
+                <section className="page-wrap">
+                  <UpdatesView key={selected.id} service={selected} onNotice={toast} ask={setDialog} onChanged={() => void tick()} />
                 </section>
               )}
               {tab === 'config' && (

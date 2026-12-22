@@ -13,4 +13,5 @@ pub mod protocol;
 pub mod rcon;
 pub mod settings;
 pub mod supervisor;
+pub mod updates;
 pub mod tasks;

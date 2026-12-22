@@ -667,7 +667,7 @@ fn arclight_releases(data_dir: &Path) -> Result<Vec<Value>, String> {
     Ok(arr)
 }
 
-fn arclight_asset(data_dir: &Path, mc_version: &str) -> Result<Option<Value>, String> {
+pub(crate) fn arclight_asset(data_dir: &Path, mc_version: &str) -> Result<Option<Value>, String> {
     let rels = arclight_releases(data_dir)?;
     for variant in ["neoforge", "forge", "fabric"] {
         let prefix = format!("arclight-{variant}-{mc_version}-");

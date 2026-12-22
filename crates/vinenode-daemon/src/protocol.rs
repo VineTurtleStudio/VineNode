@@ -135,6 +135,12 @@ pub enum Request {
     NotifyTest { #[serde(default)] text: Option<String> },
     /// 导出诊断包到 data/diag/xxx.zip
     DiagnoseExport,
+    /// 服务端 / 插件模组更新检测：立即检测并写缓存
+    UpdateCheck { id: String },
+    /// 读取上次检测缓存
+    UpdateCached { id: String },
+    /// 一键替换服务端 jar（需先停服；Paper / 原版）
+    UpdateApply { id: String },
     /// 全局设置（data/settings.toml）：旧备份复检、WebDAV 云备份等
     GlobalSettings,
     SetGlobalSettings { patch: Value },

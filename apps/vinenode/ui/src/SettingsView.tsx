@@ -198,6 +198,29 @@ export default function SettingsView({ onNotice }: Props) {
         </div>
       </section>
 
+      <section className="card">
+        <h3>
+          更新检测
+          <span className="hint">后台自动检查 MC 服务端与插件 / 模组是否有新版本</span>
+        </h3>
+        <div className="form-grid">
+          <div className="field span-2">
+            <label>检测间隔（小时）</label>
+            <input
+              className="txt"
+              type="number"
+              min={0}
+              max={168}
+              value={draft.update_check_hours}
+              onChange={(e) => setDraft({ ...draft, update_check_hours: Math.max(0, Math.min(168, Number(e.target.value) || 0)) })}
+            />
+            <span className="hint">
+              0–168 小时（默认 24）。到点后 vined 自动为每个 MC 服务检查：Paper / 原版服务端对比官方最新版，Arclight 对比 GitHub Releases，插件 / 模组按 sha1 在 Modrinth 核对。发现可更新且和上次通知的情况不同，会写日志并发 Webhook 通知（需在上方「通知」页配好 Webhook）。每个服务的检测结果在它自己的「更新」标签页随时可看、可手动刷新。
+            </span>
+          </div>
+        </div>
+      </section>
+
       <div className="settings-foot">
         <span className="hint">设置保存在本机 data\settings.toml，保存后立即生效，无需重启 vined。</span>
         <button className="btn primary" disabled={dirtyFields.length === 0 || saving} onClick={() => void save()}>

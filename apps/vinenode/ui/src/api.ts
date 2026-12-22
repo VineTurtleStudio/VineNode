@@ -254,6 +254,9 @@ export const api = {
   setNotifyConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-notify-config', patch }),
   notifyTest: (text?: string) => vn({ cmd: 'notify-test', text }),
   diagnoseExport: () => vn({ cmd: 'diagnose-export' }),
+  updateCheck: (id: string) => vn({ cmd: 'update-check', id }),
+  updateCached: (id: string) => vn({ cmd: 'update-cached', id }),
+  updateApply: (id: string) => vn({ cmd: 'update-apply', id }),
   globalSettings: () => vn({ cmd: 'global-settings' }),
   setGlobalSettings: (patch: Record<string, unknown>) => vn({ cmd: 'set-global-settings', patch }),
   cloudTest: (patch: Record<string, unknown> = {}) => vn({ cmd: 'cloud-test', patch }),
@@ -297,6 +300,33 @@ export type BuilderJob = {
   service_id: string | null;
 };
 
+export type ServerUpdateInfo = {
+  supported: boolean;
+  type: string;
+  type_label: string;
+  jar: string;
+  mc_version: string | null;
+  current: string | null;
+  current_label: string | null;
+  latest: string | null;
+  latest_label: string | null;
+  update_available: boolean;
+  can_apply: boolean;
+  apply_note: string | null;
+  download_url: string | null;
+  file_name: string | null;
+  note: string | null;
+  error: string | null;
+};
+export type UpdateCheckData = {
+  id: string;
+  checked_at: string;
+  checked_ts: number;
+  server: ServerUpdateInfo;
+  addons: { ok: boolean; loader?: string; kind?: string; mc_version?: string | null; updates: AddonUpdateItem[]; error?: string | null };
+  update_available: boolean;
+};
+export type UpdateApplyResult = { jar: string; bytes: number; backup: string; new_label: string | null; old_label: string | null; download_file: string | null };
 export type GlobalSettings = {
   backup_recheck_enabled: boolean;
   backup_recheck_days: number;
