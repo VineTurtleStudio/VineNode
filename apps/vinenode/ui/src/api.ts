@@ -253,6 +253,7 @@ export const api = {
   notifyConfig: () => vn({ cmd: 'notify-config' }),
   setNotifyConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-notify-config', patch }),
   notifyTest: (text?: string) => vn({ cmd: 'notify-test', text }),
+  diagnoseExport: () => vn({ cmd: 'diagnose-export' }),
   adoptService: (id: string, pid: number) => vn({ cmd: 'adopt-service', id, pid }),
   releaseAdopt: (id: string) => vn({ cmd: 'release-adopt', id }),
 };

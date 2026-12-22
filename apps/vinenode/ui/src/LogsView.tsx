@@ -7,10 +7,11 @@ const MAX_LINES = 3000;
 const POLL_MS = 500;
 const PALETTE = ['#3ddc97', '#7aa2ff', '#f5c451', '#d58bff', '#ff9a76', '#5fd4d6'];
 
-type Props = { services: ServiceStatus[] };
+type Props = { services: ServiceStatus[]; onNotice?: (msg: string) => void };
 
 /** 跨服务聚合日志：轮询每个服务的 logs 增量，按到达顺序拼在一起，带服务标签。 */
-export default function LogsView({ services }: Props) {
+export default function LogsView({ services, onNotice }: Props) {
+  const [exporting, setExporting] = useState(false);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [only, setOnly] = useState<string>('all');
   const [kw, setKw] = useState('');
@@ -130,6 +131,27 @@ export default function LogsView({ services }: Props) {
           </button>
           <button className="btn small" onClick={() => setEntries([])}>
             清空
+          </button>
+          <button
+            className="btn small"
+            disabled={exporting}
+            title="把守护日志、各服务日志尾部、脱敏后的配置与最近崩溃诊断打成一个 zip，放到 data\diag 目录"
+            onClick={async () => {
+              setExporting(true);
+              try {
+                const res = await api.diagnoseExport();
+                if (res.ok && res.data) {
+                  const kb = Math.max(1, Math.round(res.data.bytes / 1024));
+                  onNotice?.(`诊断包已导出：${res.data.path}（${kb} KB，共 ${res.data.files} 个文件）`);
+                } else {
+                  onNotice?.(res.error ?? '导出诊断包失败');
+                }
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            {exporting ? '导出中…' : '导出诊断包'}
           </button>
           <span className="log-count">
             {shown.length} / {entries.length} 行

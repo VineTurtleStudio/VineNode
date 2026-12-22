@@ -2,6 +2,7 @@
 //! translates protocol requests into supervisor commands.
 
 use crate::builder;
+use crate::diagnose;
 use crate::network;
 use crate::protocol::{Request, Response};
 use crate::supervisor::{audit, spawn_service, Ctrl, ServiceHandle, ServiceStatus};
@@ -790,6 +791,28 @@ impl Daemon {
                     }
                     Ok(Err(e)) => Response::err(e),
                     Err(e) => Response::err(format!("ddns sync failed: {e}")),
+                }
+            }
+            Request::DiagnoseExport => {
+                let data_dir = self.data_dir.clone();
+                let services = json!(self.statuses());
+                let started = self.started_at;
+                let uptime = (chrono::Local::now() - started).num_seconds().max(0) as u64;
+                let info = json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                    "started_at": started.to_rfc3339(),
+                    "uptime_secs": uptime,
+                    "data_dir": self.data_dir.display().to_string(),
+                    "pipe": crate::protocol::pipe_name(),
+                });
+                match tokio::task::spawn_blocking(move || diagnose::export(&data_dir, services, info)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "system", &format!("diagnose export: {}", v["file"].as_str().unwrap_or("")));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("导出诊断包失败: {e}")),
                 }
             }
             Request::NotifyConfig => Response::ok(crate::notify::config_json(&self.data_dir)),

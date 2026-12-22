@@ -396,7 +396,7 @@ export default function App() {
           )}
           {view === 'logs' && (
             <section className="page-wrap logs-wrap">
-              <LogsView services={services} />
+              <LogsView services={services} onNotice={toast} />
             </section>
           )}
           {view === 'network' && (

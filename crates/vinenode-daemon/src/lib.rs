@@ -2,6 +2,7 @@ pub mod addons;
 pub mod builder;
 pub mod config;
 pub mod network;
+pub mod diagnose;
 pub mod notify;
 pub mod daemon;
 pub mod ipc;

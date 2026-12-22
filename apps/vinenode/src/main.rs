@@ -479,6 +479,14 @@ fn build_tray_menu(app: &AppHandle<Wry>, services: &[(String, String, String, St
     let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     items.push(Box::new(show_i));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    // 全局操作：一次处理所有服务
+    let any_startable = services.iter().any(|(_, _, st, _)| matches!(st.as_str(), "stopped" | "crashed"));
+    let any_running = services.iter().any(|(_, _, st, _)| matches!(st.as_str(), "running" | "starting" | "backoff"));
+    let any_mc = services.iter().any(|(_, _, _, k)| k == "mc-java");
+    items.push(Box::new(MenuItem::with_id(app, "all|start", "▶ 全部启动", any_startable, None::<&str>)?));
+    items.push(Box::new(MenuItem::with_id(app, "all|stop", "■ 全部停止", any_running, None::<&str>)?));
+    items.push(Box::new(MenuItem::with_id(app, "all|backup", "备份所有 MC 世界", any_mc, None::<&str>)?));
+    items.push(Box::new(PredefinedMenuItem::separator(app)?));
     if services.is_empty() {
         items.push(Box::new(MenuItem::with_id(app, "noop", "（vined 未连接或暂无服务）", false, None::<&str>)?));
     }
@@ -521,6 +529,42 @@ fn tray_action_request(menu_id: &str) -> Option<Request> {
         "kill" => Some(Request::Stop { id, force: true }),
         "backup" => Some(Request::BackupCreate { id }),
         _ => None,
+    }
+}
+
+/// 托盘全局操作：按当前状态挑出需要处理的服务，依次发起请求（间隔 400ms，避免同时拉起多个进程抢资源）。
+async fn run_all_action(action: &str) {
+    let Ok(resp) = ipc::call(&Request::Status).await else {
+        return;
+    };
+    let Some(arr) = resp.data.as_ref().and_then(|d| d.as_array()) else {
+        return;
+    };
+    let list: Vec<(String, String, String)> = arr
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap_or("").to_string(),
+                s["status"].as_str().unwrap_or("").to_string(),
+                s["kind"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .filter(|(id, _, _)| !id.is_empty())
+        .collect();
+    let mut first = true;
+    for (id, st, kind) in list {
+        let req = match action {
+            "start" if matches!(st.as_str(), "stopped" | "crashed") => Some(Request::Start { id }),
+            "stop" if matches!(st.as_str(), "running" | "starting" | "backoff") => Some(Request::Stop { id, force: false }),
+            "backup" if kind == "mc-java" => Some(Request::BackupCreate { id }),
+            _ => None,
+        };
+        let Some(req) = req else { continue };
+        if !first {
+            let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(400))).await;
+        }
+        first = false;
+        let _ = ipc::call(&req).await;
     }
 }
 
@@ -590,7 +634,11 @@ fn main() {
                         "show" => show_main(app),
                         "quit" => app.exit(0),
                         _ => {
-                            if let Some(req) = tray_action_request(&id) {
+                            if let Some(action) = id.strip_prefix("all|").map(|s| s.to_string()) {
+                                tauri::async_runtime::spawn(async move {
+                                    run_all_action(&action).await;
+                                });
+                            } else if let Some(req) = tray_action_request(&id) {
                                 tauri::async_runtime::spawn(async move {
                                     let _ = ipc::call(&req).await;
                                 });

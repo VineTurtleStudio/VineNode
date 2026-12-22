@@ -129,6 +129,8 @@ pub enum Request {
     NetworkApplyDns,
     DdnsSync,
     /// Offline push notification (webhook) settings stored in notify.toml.
+    /// 导出诊断包到 data/diag/xxx.zip
+    DiagnoseExport,
     NotifyConfig,
     SetNotifyConfig { patch: Value },
     /// Send a test message to the configured webhook (blocking, returns ok / error).
