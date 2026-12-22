@@ -106,3 +106,35 @@ pub fn terminate(pid: u32) -> Result<(), String> {
 pub fn terminate(_pid: u32) -> Result<(), String> {
     Err("仅支持 Windows".into())
 }
+
+/// 找出本机 `port` 端口的 TCP 监听进程（netstat 拿 PID）。用于认领外部进程时核对 PID。
+#[cfg(windows)]
+pub fn listener_pid(port: u16) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "TCP"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let suffix = format!(":{port}");
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[1].ends_with(&suffix)
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = cols[4].parse::<u32>() {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn listener_pid(_port: u16) -> Option<u32> {
+    None
+}

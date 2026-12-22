@@ -66,7 +66,7 @@ export default function App() {
         // 桌面通知：运行中的服务掉线 / 被熔断 / 启动失败时提醒一次
         for (const s of list) {
           const before = prevStatus.current[s.id];
-          if (before && (before === 'running' || before === 'starting') && (s.status === 'crashed' || s.status === 'stopped' || s.status === 'backoff')) {
+          if (before && (before === 'running' || before === 'starting' || before === 'external') && (s.status === 'crashed' || s.status === 'stopped' || s.status === 'backoff')) {
             const kind = s.last_exit?.kind;
             if (s.status === 'crashed' || kind === 'crash' || kind === 'oom' || kind === 'spawn-failed' || kind === 'external-exit') {
               const why = kind === 'oom' ? '内存不足' : kind === 'spawn-failed' ? '启动失败' : kind === 'crash' ? '异常退出' : s.status === 'crashed' ? '连续失败已熔断' : '进程退出';
@@ -415,8 +415,30 @@ export default function App() {
                 )}
                 {selected.status === 'external' && (
                   <div className="adopt-note">
-                    <b>外部进程 pid {selected.pid}</b>
-                    这是上一次守护退出时遗留、仍在运行的进程，VineNode 重新启动后认出了它：可以看状态、内存和日志，也能「强制结束」；但它的输出管道已经断开，没法再发命令或优雅停止。结束它之后再点「启动」，就回到正常托管。
+                    <div>
+                      <b>外部进程 pid {selected.pid}</b>
+                      这个进程是 VineNode 认领的（之前由旧守护 / 旧看门狗 / 手动启动拉起，或上一次守护退出时留下）。可以看状态、内存、运行时长和日志；但它没有输入管道，发不了控制台命令也不能优雅停止，只能「强制结束」。它退出后如果「自动重启」是开的，VineNode 会按正常方式重新拉起并接管。
+                    </div>
+                    <div className="adopt-actions">
+                      <button
+                        className="btn small"
+                        onClick={() =>
+                          setDialog({
+                            title: `解除认领 ${selected.name}？`,
+                            body: '解除后 VineNode 不再监视这个进程，进程本身继续运行、不会中断。想再次认领的话，在服务页的黄色提示条里点「认领该进程」。',
+                            confirmLabel: '解除认领',
+                            onConfirm: async () => {
+                              const r = await api.releaseAdopt(selected.id);
+                              if (!r.ok) toast(r.error ?? '操作失败');
+                              else toast('已解除认领，进程仍在运行');
+                              void tick();
+                            },
+                          })
+                        }
+                      >
+                        解除认领（不结束进程）
+                      </button>
+                    </div>
                   </div>
                 )}
                 {portInUse && selected.pid == null && (
@@ -429,6 +451,29 @@ export default function App() {
                     ) : null}
                     可能有一个外部实例（旧看门狗 / 手动启动）还在跑。此时点「启动」会弹确认；也可以执行
                     <code>netstat -ano | findstr :{selected.port}</code> 自己核对。
+                    {portHolder && (
+                      <div className="port-warn-actions">
+                        <button
+                          className="btn small primary"
+                          title="不重启、不中断这个进程，只是把它交给 VineNode 监视状态与日志"
+                          onClick={() =>
+                            setDialog({
+                              title: `认领 ${portHolder.name}（PID ${portHolder.pid}）？`,
+                              body: `把这个已经在跑的外部进程交给 VineNode 监视：状态、内存、运行时长和日志都能看到，进程退出后由「自动重启」策略接手启动。不会重启或中断它；但它仍是外部进程，控制台发不了命令（Minecraft 可走 RCON），要完全接管需等它退出后再启动。`,
+                              confirmLabel: '认领进程',
+                              onConfirm: async () => {
+                                const r = await api.adoptService(selected.id, portHolder.pid);
+                                if (!r.ok) toast(r.error ?? '认领失败');
+                                else toast(`已认领 pid ${portHolder.pid}，开始监视`);
+                                void tick();
+                              },
+                            })
+                          }
+                        >
+                          认领该进程
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
                 {selected.last_exit && (

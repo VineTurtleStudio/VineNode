@@ -7,11 +7,49 @@ use vinenode_daemon::supervisor::ServiceStatus;
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_daemon = matches!(args.first().map(|s| s.as_str()), None | Some("daemon") | Some("run"));
+    // 在终端里直接敲 `vined daemon` 时默认转到后台运行：不然关掉终端就会把守护一起带走。
+    // 想留在前台看输出加 --foreground；GUI 自动拉起时同样会转到后台（无窗口）。
+    if is_daemon && !args.iter().any(|a| a == "--foreground") && detach_self() {
+        println!("[vined] 守护进程已在后台启动，可以关闭本终端");
+        return;
+    }
     let code = match args.first().map(|s| s.as_str()) {
         None | Some("daemon") | Some("run") => run_daemon().await,
         _ => run_cli(&args).await,
     };
     std::process::exit(code);
+}
+
+/// 把自己以 DETACHED_PROCESS 重新拉起（脱离当前控制台），成功返回 true。
+#[cfg(windows)]
+fn detach_self() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    if std::env::var_os("VINED_DETACHED").is_some() {
+        return false;
+    }
+    // 本来就没有控制台（服务 / 计划任务方式），不用再脱离
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow().is_null() } {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--foreground")
+        .env("VINED_DETACHED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn().is_ok()
+}
+
+#[cfg(not(windows))]
+fn detach_self() -> bool {
+    false
 }
 
 async fn run_daemon() -> i32 {
@@ -73,6 +111,31 @@ async fn run_cli(args: &[String]) -> i32 {
             (Some(id), Some("off")) => Request::AutoRestart { id: id.to_string(), enabled: false },
             _ => return usage(),
         },
+        "adopt" => match (positional.get(1), positional.get(2).and_then(|p| p.parse::<u32>().ok())) {
+            (Some(id), Some(pid)) => Request::AdoptService { id: id.to_string(), pid },
+            (Some(id), None) => {
+                // 没给 PID 就按服务配置的端口找监听者
+                let port = match ipc::call(&Request::ServiceSettings { id: id.to_string() }).await {
+                    Ok(r) => r.data.and_then(|d| d.get("port").and_then(|p| p.as_u64())).map(|p| p as u16),
+                    Err(e) => {
+                        eprintln!("vined: {e}");
+                        return 1;
+                    }
+                };
+                match port.and_then(|p| vinenode_daemon::metrics::listener_pid(p)) {
+                    Some(pid) => Request::AdoptService { id: id.to_string(), pid },
+                    None => {
+                        eprintln!("vined: 找不到服务 {id} 的监听进程，请手动指定 PID：vined adopt {id} <pid>");
+                        return 1;
+                    }
+                }
+            }
+            _ => return usage(),
+        },
+        "release" => match positional.get(1) {
+            Some(id) => Request::ReleaseAdopt { id: id.to_string() },
+            None => return usage(),
+        },
         "shutdown" => Request::Shutdown,
         _ => return usage(),
     };
@@ -86,7 +149,7 @@ async fn run_cli(args: &[String]) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: vined [daemon] | status [--json] | start <id> | stop <id> [--force] | restart <id> | send <id> <line...> | logs <id> [-n N] | auto <id> on|off | shutdown");
+    eprintln!("usage: vined [daemon [--foreground]] | status [--json] | start <id> | stop <id> [--force] | restart <id> | send <id> <line...> | logs <id> [-n N] | auto <id> on|off | adopt <id> [pid] | release <id> | shutdown");
     2
 }
 

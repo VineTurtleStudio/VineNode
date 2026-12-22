@@ -109,6 +109,11 @@ pub enum Request {
     NetworkStatus,
     NetworkApplyDns,
     DdnsSync,
+    /// Adopt a process that is already running outside VineNode (old daemon / watchdog / started by hand).
+    /// The daemon only watches it (status / memory / logs); its stdio is not reattach-able.
+    AdoptService { id: String, pid: u32 },
+    /// Stop watching an adopted process without killing it.
+    ReleaseAdopt { id: String },
     /// Daemon health/version info for the GUI status pill.
     DaemonInfo,
     Shutdown,

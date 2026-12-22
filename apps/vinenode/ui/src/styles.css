@@ -1892,6 +1892,13 @@ input[type='checkbox'] {
   margin-right: 6px;
 }
 
+.adopt-actions,
+.port-warn-actions {
+  margin-top: 8px;
+  display: flex;
+  gap: 8px;
+}
+
 /* ---------- 0.2.4 玩家管理与在线状态 ---------- */
 .players-page {
   display: flex;

@@ -658,6 +658,38 @@ impl Daemon {
                     Err(e) => Response::err(format!("dns apply failed: {e}")),
                 }
             }
+            Request::AdoptService { id, pid } => {
+                let Some(h) = self.find(&id) else {
+                    return Response::err(format!("unknown service '{id}'"));
+                };
+                let (port, cur_pid) = {
+                    let s = h.shared.lock().unwrap();
+                    (s.cfg.health.port, s.pid)
+                };
+                if let Some(cur) = cur_pid {
+                    return Response::err(format!("服务 '{id}' 已在跟踪 pid {cur}，无需认领"));
+                }
+                if !crate::metrics::is_alive(pid) {
+                    return Response::err(format!("进程 {pid} 不存在或已经退出"));
+                }
+                // 配置了端口的服务，要求这个 PID 确实就是该端口的监听者，避免认领错进程
+                if let Some(p) = port {
+                    let owner = pid;
+                    let actual = tokio::task::spawn_blocking(move || crate::metrics::listener_pid(p)).await.unwrap_or(None);
+                    if actual != Some(owner) {
+                        let who = actual.map(|x| format!("当前监听端口 {p} 的进程是 pid {x}")).unwrap_or_else(|| format!("端口 {p} 当前没有进程在监听"));
+                        return Response::err(format!("pid {pid} 不是端口 {p} 的监听进程（{who}），已取消认领"));
+                    }
+                }
+                match self.ctrl(&id, |r| Ctrl::Adopt { pid, reply: r }).await {
+                    Ok(()) => Response::ok(json!({"id": id, "pid": pid, "adopted": true})),
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::ReleaseAdopt { id } => match self.ctrl(&id, |r| Ctrl::ReleaseAdopt(r)).await {
+                Ok(()) => Response::ok(json!({"id": id, "released": true})),
+                Err(e) => Response::err(e),
+            },
             Request::DaemonInfo => {
                 let started = self.started_at;
                 let uptime = (chrono::Local::now() - started).num_seconds().max(0) as u64;

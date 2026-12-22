@@ -35,6 +35,10 @@ pub enum Ctrl {
     SetBackup { schedule: BackupSchedule, reply: Reply },
     /// Replace the daily-task list held in shared state.
     SetTasks { tasks: Vec<crate::tasks::DailyTask>, reply: Reply },
+    /// 认领一个正在运行的外部进程（旧守护 / 旧看门狗 / 手动启动留下的）：只接管监视，不接管输入输出。
+    Adopt { pid: u32, reply: Reply },
+    /// 解除认领（进程继续运行）。
+    ReleaseAdopt(Reply),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +196,15 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
     let data = data_dir.to_path_buf();
     tokio::spawn(async move { run_service(cfg, rx, worker, data, adopted_pid).await });
     ServiceHandle { tx, shared }
+}
+
+/// Windows FILETIME（1601-01-01 起的 100ns 计数）转本地时间，用来还原被认领进程的启动时刻。
+fn filetime_to_local(ft: u64) -> Option<DateTime<Local>> {
+    if ft < 116_444_736_000_000_000 {
+        return None;
+    }
+    let unix_secs = (ft / 10_000_000) as i64 - 11_644_473_600;
+    DateTime::from_timestamp(unix_secs, 0).map(|t| t.with_timezone(&Local))
 }
 
 /// 认领外部进程时，从日志文件尾部恢复最近输出到环形缓冲（去掉落盘时加的 `[时间] ` 前缀）。
@@ -701,6 +714,56 @@ async fn run_service(
                         shared.lock().unwrap().tasks = tasks;
                         let _ = reply.send(Ok(()));
                     }
+                    Some(Ctrl::Adopt { pid, reply }) => {
+                        if child.is_some() {
+                            let _ = reply.send(Err("服务正由 VineNode 运行，无需认领".into()));
+                        } else if let Some(old) = adopted_pid {
+                            let _ = reply.send(Err(format!("已经认领了 pid {old}，先解除认领或结束它")));
+                        } else if !crate::metrics::is_alive(pid) {
+                            let _ = reply.send(Err(format!("进程 {pid} 不存在或已经退出")));
+                        } else {
+                            let created = crate::metrics::creation_time(pid);
+                            let started = created.and_then(filetime_to_local).unwrap_or_else(Local::now);
+                            let started_s = started.to_rfc3339();
+                            // 写 owned.json：以后即使守护再退出，重启后也能自动认出这个进程
+                            let mut saved = false;
+                            if let Some(o) = Owned::capture(pid, &cfg.name, &started_s) {
+                                o.save(&owned::owned_path(&data_dir, &cfg.id));
+                                saved = true;
+                            }
+                            adopted_pid = Some(pid);
+                            {
+                                let mut s = shared.lock().unwrap();
+                                s.pid = Some(pid);
+                                s.status = "external".into();
+                                s.started_at = Some(started);
+                                s.failures = 0;
+                                s.last_exit = None;
+                                preload_ring(&mut s);
+                            }
+                            push_line(&shared, 3, &format!("--- 已认领外部进程 pid {pid}，开始监视；它没有输入管道，发命令请用 RCON，退出后由 VineNode 接手 ---"), false);
+                            log_daemon(&data_dir, &format!("{}: adopted running pid {pid} at runtime (owned={saved})", cfg.id));
+                            audit(&data_dir, &cfg.id, &format!("adopt external pid {pid}"));
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Some(Ctrl::ReleaseAdopt(reply)) => {
+                        if let Some(pid) = adopted_pid.take() {
+                            owned::remove(&owned::owned_path(&data_dir, &cfg.id));
+                            {
+                                let mut s = shared.lock().unwrap();
+                                s.pid = None;
+                                s.started_at = None;
+                                s.status = "stopped".into();
+                            }
+                            push_line(&shared, 3, &format!("--- 已解除认领 pid {pid}（进程继续运行，不再由 VineNode 监视）---"), false);
+                            log_daemon(&data_dir, &format!("{}: released adopted pid {pid} (left running)", cfg.id));
+                            audit(&data_dir, &cfg.id, &format!("release adopted pid {pid}"));
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = reply.send(Err("当前没有认领中的进程".into()));
+                        }
+                    }
                     Some(Ctrl::Shutdown(reply)) => {
                         restart_at = None;
                         pending_restart = false;
@@ -843,18 +906,25 @@ async fn run_service(
                     if !crate::metrics::is_alive(pid) {
                         adopted_pid = None;
                         owned::remove(&owned::owned_path(&data_dir, &cfg.id));
-                        let uptime = {
+                        let (uptime, auto, policy) = {
                             let mut s = shared.lock().unwrap();
                             let uptime = s.started_at.map(|t| (Local::now() - t).num_seconds().max(0) as u64).unwrap_or(0);
                             s.pid = None;
                             s.started_at = None;
-                            s.status = "stopped".into();
                             s.failures = 0;
                             s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
-                            uptime
+                            (uptime, s.auto_restart, cfg.restart.policy)
                         };
                         push_line(&shared, 3, &format!("--- external process pid {pid} exited, uptime={uptime}s ---"), false);
                         log_daemon(&data_dir, &format!("{}: adopted pid {pid} exited after {uptime}s", cfg.id));
+                        // 被认领的进程退出后不再是「外部进程」：按自动重启策略接手，从下一次启动起就是正常托管的进程
+                        if auto && policy != RestartPolicy::Never && restart_at.is_none() {
+                            shared.lock().unwrap().status = "backoff".into();
+                            restart_at = Some(Instant::now() + Duration::from_secs(3));
+                            log_daemon(&data_dir, &format!("{}: adopted process exited, will relaunch in 3s", cfg.id));
+                        } else {
+                            shared.lock().unwrap().status = "stopped".into();
+                        }
                     }
                 }
                 let now_inst = Instant::now();

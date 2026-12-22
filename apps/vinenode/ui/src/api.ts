@@ -235,6 +235,8 @@ export const api = {
   networkApplyDns: () => vn({ cmd: 'network-apply-dns' }),
   daemonInfo: () => vn({ cmd: 'daemon-info' }),
   ddnsSync: () => vn({ cmd: 'ddns-sync' }),
+  adoptService: (id: string, pid: number) => vn({ cmd: 'adopt-service', id, pid }),
+  releaseAdopt: (id: string) => vn({ cmd: 'release-adopt', id }),
 };
 
 export type JavaInfo = { path: string; version: string; major: number };
