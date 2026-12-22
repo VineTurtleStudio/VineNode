@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, PropEntry, PropsData, ServiceStatus, SettingsData } from './api';
+import { api, JavaInfo, PropEntry, PropsData, ServiceStatus, SettingsData } from './api';
 
 type AskDialog = (d: { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> | void }) => void;
 
@@ -23,7 +23,8 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [settingsError, setSettingsError] = useState('');
-  const [cfgDraft, setCfgDraft] = useState<{ xms: string; xmx: string; policy: string; autostart: boolean } | null>(null);
+  const [cfgDraft, setCfgDraft] = useState<{ xms: string; xmx: string; policy: string; autostart: boolean; java: string } | null>(null);
+  const [javas, setJavas] = useState<JavaInfo[]>([]);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -41,7 +42,7 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
     if (s.ok && s.data) {
       const sd = s.data as SettingsData;
       setSettings(sd);
-      setCfgDraft({ xms: sd.xms ?? '', xmx: sd.xmx ?? '', policy: sd.policy, autostart: sd.autostart });
+      setCfgDraft({ xms: sd.xms ?? '', xmx: sd.xmx ?? '', policy: sd.policy, autostart: sd.autostart, java: sd.java ?? '' });
       setSettingsError('');
     } else {
       setSettings(null);
@@ -52,6 +53,13 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    void (async () => {
+      const r = await api.envProbe();
+      if (r.ok && r.data) setJavas((r.data as { java?: JavaInfo[] }).java ?? []);
+    })();
+  }, [service.id]);
 
   const changes = useMemo(() => {
     const out: Record<string, string> = {};
@@ -68,7 +76,8 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
       cfgDraft.xms !== (settings.xms ?? '') ||
       cfgDraft.xmx !== (settings.xmx ?? '') ||
       cfgDraft.policy !== settings.policy ||
-      cfgDraft.autostart !== settings.autostart
+      cfgDraft.autostart !== settings.autostart ||
+      cfgDraft.java !== (settings.java ?? '')
     );
   }, [settings, cfgDraft]);
 
@@ -129,11 +138,12 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
   const saveSettings = async () => {
     if (!cfgDraft || !settings) return;
     setBusy(true);
-    const patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean } = {};
+    const patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean; java?: string } = {};
     if (cfgDraft.xms !== (settings.xms ?? '')) patch.xms = cfgDraft.xms;
     if (cfgDraft.xmx !== (settings.xmx ?? '')) patch.xmx = cfgDraft.xmx;
     if (cfgDraft.policy !== settings.policy) patch.policy = cfgDraft.policy;
     if (cfgDraft.autostart !== settings.autostart) patch.autostart = cfgDraft.autostart;
+    if (cfgDraft.java !== (settings.java ?? '')) patch.java = cfgDraft.java;
     const res = await api.setSettings(service.id, patch);
     setBusy(false);
     if (!res.ok) {
@@ -200,6 +210,23 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
                   <input className="txt" type="text" value={cfgDraft.xmx} placeholder="6G" onChange={(e) => setCfgDraft({ ...cfgDraft, xmx: e.target.value })} />
                   <span className="hint">不能超过本机空闲内存，且 ≥ Xms</span>
                 </div>
+                <div className="field">
+                  <label>Java 运行时</label>
+                  <select value={cfgDraft.java} onChange={(e) => setCfgDraft({ ...cfgDraft, java: e.target.value })}>
+                    <option value="">自动选择（推荐）</option>
+                    {javas.map((j) => (
+                      <option key={j.path} value={j.path}>
+                        Java {j.major}（{j.version}）· {j.path}
+                      </option>
+                    ))}
+                    {cfgDraft.java && !javas.some((j) => j.path === cfgDraft.java) && (
+                      <option value={cfgDraft.java}>{cfgDraft.java}</option>
+                    )}
+                  </select>
+                  <span className="hint">
+                    {javas.length > 0 ? `本机探测到 ${javas.length} 个 Java；` : '还没探测到 Java；'}换 Java 后需重启服务生效
+                  </span>
+                </div>
               </>
             )}
             <div className="field">
@@ -232,7 +259,7 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
         {cfgDraft && settings && (
           <div className="card-foot">
             {settingsDirty && <span className="dirty">有未保存的修改</span>}
-            <button className="btn" disabled={!settingsDirty || busy} onClick={() => settings && setCfgDraft({ xms: settings.xms ?? '', xmx: settings.xmx ?? '', policy: settings.policy, autostart: settings.autostart })}>
+            <button className="btn" disabled={!settingsDirty || busy} onClick={() => settings && setCfgDraft({ xms: settings.xms ?? '', xmx: settings.xmx ?? '', policy: settings.policy, autostart: settings.autostart, java: settings.java ?? '' })}>
               放弃
             </button>
             <button className="btn primary" disabled={!settingsDirty || busy} onClick={() => void saveSettings()}>

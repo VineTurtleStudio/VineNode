@@ -203,10 +203,10 @@ impl Daemon {
                 Some(cfg) => Response::ok(crate::config::read_settings(&cfg)),
                 None => Response::err(format!("unknown service '{id}'")),
             },
-            Request::SetServiceSettings { id, xms, xmx, policy, autostart } => match self.find(&id) {
+            Request::SetServiceSettings { id, xms, xmx, policy, autostart, java } => match self.find(&id) {
                 Some(h) => {
                     let cfg = h.shared.lock().unwrap().cfg.clone();
-                    match crate::config::write_settings(&self.data_dir, &cfg, xms, xmx, policy, autostart) {
+                    match crate::config::write_settings(&self.data_dir, &cfg, xms, xmx, policy, autostart, java.clone()) {
                         Ok(v) => {
                             // mirror into the live config so the next launch/restart uses it
                             let mut s = h.shared.lock().unwrap();
@@ -225,6 +225,9 @@ impl Daemon {
                             }
                             if let Some(a) = v["autostart"].as_bool() {
                                 s.cfg.autostart.enabled = a;
+                            }
+                            if java.is_some() {
+                                s.cfg.launch.java = v["java"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string());
                             }
                             audit(&self.data_dir, &id, &format!("service settings updated: {v}"));
                             drop(s);
@@ -354,6 +357,114 @@ impl Daemon {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e),
             },
+            Request::Addons { id } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    match tokio::task::spawn_blocking(move || crate::addons::list(&cfg)).await {
+                        Ok(v) => Response::ok(v),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonToggle { id, file } => match self.cfg_of(&id) {
+                Some(cfg) => match crate::addons::toggle(&cfg, &file) {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("addon toggle: {file} -> {}", v["name"].as_str().unwrap_or("")));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonDelete { id, file } => match self.cfg_of(&id) {
+                Some(cfg) => match crate::addons::delete(&cfg, &file) {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("addon delete: {file}"));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonSearch { id, query } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    match tokio::task::spawn_blocking(move || crate::addons::search(&cfg, &query)).await {
+                        Ok(Ok(v)) => Response::ok(v),
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonInstall { id, project_id } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    let pid = project_id.clone();
+                    match tokio::task::spawn_blocking(move || crate::addons::install_from_modrinth(&cfg, &pid)).await {
+                        Ok(Ok(v)) => {
+                            audit(&self.data_dir, &id, &format!("addon install: {} -> {}", project_id, v["file"].as_str().unwrap_or("")));
+                            Response::ok(v)
+                        }
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonInstallUrl { id, url, filename } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    match tokio::task::spawn_blocking(move || crate::addons::install_from_url(&cfg, &url, &filename)).await {
+                        Ok(Ok(v)) => {
+                            audit(&self.data_dir, &id, &format!("addon install url: {}", v["file"].as_str().unwrap_or("")));
+                            Response::ok(v)
+                        }
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::Worlds { id } => match self.cfg_of(&id) {
+                Some(cfg) => match tokio::task::spawn_blocking(move || crate::config::list_worlds(&cfg)).await {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::WorldReset { id } => {
+                let Some(h) = self.find(&id) else {
+                    return Response::err(format!("unknown service '{id}'"));
+                };
+                let (cfg, status) = {
+                    let s = h.shared.lock().unwrap();
+                    (s.cfg.clone(), s.status.clone())
+                };
+                if cfg.kind != vinenode_core::ServiceKind::McJava {
+                    return Response::err("世界重置只支持 Minecraft 服务");
+                }
+                if !matches!(status.as_str(), "stopped" | "crashed") {
+                    return Response::err("重置世界前请先停止服务（当前状态不是已停止）");
+                }
+                match tokio::task::spawn_blocking(move || crate::config::reset_world(&cfg)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, &id, &format!("world reset: {}", v["reset"].as_str().unwrap_or("")));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
             Request::RemoveService { id } => match self.remove_service(&id).await {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e),

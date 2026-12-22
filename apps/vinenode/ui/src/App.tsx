@@ -7,8 +7,9 @@ import CreateView from './CreateView';
 import LogsView from './LogsView';
 import NetworkView from './NetworkView';
 import PlayersView from './PlayersView';
+import AddonsView from './AddonsView';
 
-type Tab = 'terminal' | 'players' | 'config' | 'backup';
+type Tab = 'terminal' | 'players' | 'addons' | 'config' | 'backup';
 type View = 'service' | 'logs' | 'create' | 'network';
 
 type Dialog = {
@@ -118,7 +119,7 @@ export default function App() {
 
   // 选中的服务不是 MC 时，玩家页签自动退回终端
   useEffect(() => {
-    if (tab === 'players' && selKind !== 'mc-java') setTab('terminal');
+    if ((tab === 'players' || tab === 'addons') && selKind !== 'mc-java') setTab('terminal');
   }, [tab, selKind]);
 
   const askStart = async (s: ServiceStatus) => {
@@ -381,7 +382,7 @@ export default function App() {
                 {(
                   ([
                     ['terminal', '终端'],
-                    ...(selected.kind === 'mc-java' ? [['players', '玩家']] : []),
+                    ...(selected.kind === 'mc-java' ? ([['players', '玩家'], ['addons', '插件']] as [Tab, string][]) : []),
                     ['config', '配置'],
                     ['backup', '备份'],
                   ] as [Tab, string][])
@@ -406,6 +407,11 @@ export default function App() {
               {tab === 'players' && selected.kind === 'mc-java' && (
                 <section className="page-wrap">
                   <PlayersView key={selected.id} service={selected} onNotice={toast} ask={setDialog} />
+                </section>
+              )}
+              {tab === 'addons' && selected.kind === 'mc-java' && (
+                <section className="page-wrap">
+                  <AddonsView key={selected.id} service={selected} onNotice={toast} ask={setDialog} onChanged={() => void tick()} />
                 </section>
               )}
               {tab === 'config' && (

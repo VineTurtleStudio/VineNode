@@ -181,9 +181,17 @@ export const api = {
   props: (id: string) => vn({ cmd: 'props', id }),
   setProps: (id: string, changes: Record<string, string>) => vn({ cmd: 'set-props', id, changes }),
   settings: (id: string) => vn({ cmd: 'service-settings', id }),
-  setSettings: (id: string, patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean }) =>
+  setSettings: (id: string, patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean; java?: string }) =>
     vn({ cmd: 'set-service-settings', id, ...patch }),
   backups: (id: string) => vn({ cmd: 'backups', id }),
+  addons: (id: string) => vn({ cmd: 'addons', id }),
+  addonToggle: (id: string, file: string) => vn({ cmd: 'addon-toggle', id, file }),
+  addonDelete: (id: string, file: string) => vn({ cmd: 'addon-delete', id, file }),
+  addonSearch: (id: string, query: string) => vn({ cmd: 'addon-search', id, query }),
+  addonInstall: (id: string, project_id: string) => vn({ cmd: 'addon-install', id, project_id }),
+  addonInstallUrl: (id: string, url: string, filename: string) => vn({ cmd: 'addon-install-url', id, url, filename }),
+  worlds: (id: string) => vn({ cmd: 'worlds', id }),
+  worldReset: (id: string) => vn({ cmd: 'world-reset', id }),
   createBackup: (id: string) => vn({ cmd: 'backup-create', id }),
   restoreBackup: (id: string, file: string) => vn({ cmd: 'backup-restore', id, file }),
   deleteBackup: (id: string, file: string) => vn({ cmd: 'backup-delete', id, file }),
@@ -327,7 +335,30 @@ export type SettingsData = {
   port: number | null;
   startup_pattern: string | null;
   autostart: boolean;
+  java?: string | null;
 };
+
+export type AddonItem = { name: string; enabled: boolean; bytes: number; modified?: string | null };
+export type AddonsData = {
+  dir: string;
+  kind: string;
+  loader: string;
+  exists: boolean;
+  mc_version: string | null;
+  items: AddonItem[];
+};
+export type ModrinthHit = {
+  project_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  downloads: number;
+  icon_url: string | null;
+  author: string;
+};
+export type AddonSearchData = { loader: string; kind: string; mc_version: string | null; hits: ModrinthHit[] };
+export type WorldItem = { name: string; is_main: boolean; bytes: number; modified: string | null };
+export type WorldsData = { workdir: string; main: string; items: WorldItem[] };
 
 export type BackupItem = { file: string; bytes: number; modified: string | null };
 export type BackupsData = { dir: string; items: BackupItem[] };

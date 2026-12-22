@@ -47,6 +47,9 @@ pub enum Request {
         policy: Option<String>,
         #[serde(default)]
         autostart: Option<bool>,
+        /// Java executable path (empty string = let vined auto-pick)
+        #[serde(default)]
+        java: Option<String>,
     },
     Backups { id: String },
     /// Automatic world-backup schedule (backup.json).
@@ -55,6 +58,16 @@ pub enum Request {
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },
+    /// Minecraft plugins / mods: list, enable/disable, delete, Modrinth search and install.
+    Addons { id: String },
+    AddonToggle { id: String, file: String },
+    AddonDelete { id: String, file: String },
+    AddonSearch { id: String, query: String },
+    AddonInstall { id: String, project_id: String },
+    AddonInstallUrl { id: String, url: String, filename: String },
+    /// World directories with sizes; reset the main world (service must be stopped).
+    Worlds { id: String },
+    WorldReset { id: String },
     /// Read whitelist / ops / banned players / banned IPs (Minecraft services).
     Players { id: String },
     /// Player management: whitelist-add | whitelist-remove | op | deop | ban | pardon | ban-ip | unban-ip.

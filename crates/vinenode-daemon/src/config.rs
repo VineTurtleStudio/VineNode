@@ -115,6 +115,7 @@ pub fn read_settings(cfg: &ServiceConfig) -> Value {
         "port": cfg.health.port,
         "startup_pattern": cfg.health.startup_pattern,
         "autostart": cfg.autostart.enabled,
+        "java": cfg.launch.java,
         "log_file": "",
     })
 }
@@ -132,6 +133,7 @@ pub fn write_settings(
     xmx: Option<String>,
     policy: Option<String>,
     autostart: Option<bool>,
+    java: Option<String>,
 ) -> Result<Value, String> {
     let path = service_toml_path(data_dir, &cfg.id);
     let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
@@ -170,6 +172,31 @@ pub fn write_settings(
         }
     }
 
+    let new_java: Option<String> = match &java {
+        Some(v) if !v.trim().is_empty() => {
+            let p = v.trim();
+            if !Path::new(p).is_file() {
+                return Err(format!("找不到 Java 可执行文件：{p}"));
+            }
+            Some(p.to_string())
+        }
+        Some(_) => None,
+        None => cfg.launch.java.clone(),
+    };
+    if let Some(jv) = &java {
+        let launch = doc
+            .as_table_mut()
+            .entry("launch")
+            .or_insert(toml_edit::table())
+            .as_table_mut()
+            .ok_or("service.toml 的 launch 不是表")?;
+        if jv.trim().is_empty() {
+            launch.remove("java");
+        } else {
+            launch["java"] = toml_edit::value(jv.trim().to_string());
+        }
+    }
+
     if let Some(p) = &policy {
         if !matches!(p.as_str(), "always" | "on-failure" | "never") {
             return Err("重启策略只能是 always / on-failure / never".into());
@@ -199,6 +226,7 @@ pub fn write_settings(
         "xmx": new_xmx,
         "policy": policy.map(|p| p.to_string()).unwrap_or_else(|| match cfg.restart.policy { RestartPolicy::Always => "always".into(), RestartPolicy::OnFailure => "on-failure".into(), RestartPolicy::Never => "never".into() }),
         "autostart": autostart.unwrap_or(cfg.autostart.enabled),
+        "java": new_java,
     }))
 }
 
@@ -426,4 +454,99 @@ pub fn prune_backups(data_dir: &Path, id: &str, keep: usize) -> Vec<String> {
         }
     }
     removed
+}
+
+// ---------- worlds ----------
+
+fn tree_size(p: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                total += tree_size(&path);
+            } else if let Ok(md) = e.metadata() {
+                total += md.len();
+            }
+        }
+    }
+    total
+}
+
+/// 列出工作目录里所有带 level.dat 的世界目录（主世界 + 下界/末地维度），带占用大小。
+pub fn list_worlds(cfg: &ServiceConfig) -> Value {
+    let wd = Path::new(&cfg.workdir);
+    let main = world_dir(cfg);
+    let main_name = main.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(wd) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let level = p.join("level.dat");
+            if !level.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let modified = level
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string());
+            items.push(json!({
+                "name": name,
+                "is_main": name == main_name,
+                "bytes": tree_size(&p),
+                "modified": modified,
+            }));
+        }
+    }
+    items.sort_by(|a, b| b["is_main"].as_bool().cmp(&a["is_main"].as_bool()).then_with(|| a["name"].as_str().cmp(&b["name"].as_str())));
+    json!({
+        "workdir": wd.display().to_string(),
+        "main": main_name,
+        "items": items,
+    })
+}
+
+/// 重置主世界：把主世界目录（以及 Paper 的 `<名>_nether` / `<名>_the_end`）改名到
+/// `<名>.reset-<时间>` 并尝试删除；删不掉（被占用）也会留着改名后的目录并告知。
+/// 调用方必须保证服务未在运行。
+pub fn reset_world(cfg: &ServiceConfig) -> Result<Value, String> {
+    let main = world_dir(cfg);
+    if !main.is_dir() {
+        return Err(format!("主世界目录不存在：{}", main.display()));
+    }
+    let wd = Path::new(&cfg.workdir);
+    let name = main.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut targets = vec![main.clone()];
+    for suffix in ["_nether", "_the_end"] {
+        let sib = wd.join(format!("{name}{suffix}"));
+        if sib.is_dir() {
+            targets.push(sib);
+        }
+    }
+    let mut renamed = Vec::new();
+    let mut leftover = Vec::new();
+    for t in targets {
+        let base = t.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
+        let dst = wd.join(format!("{base}.reset-{stamp}"));
+        match std::fs::rename(&t, &dst) {
+            Ok(()) => {
+                renamed.push(dst.display().to_string());
+                if std::fs::remove_dir_all(&dst).is_err() {
+                    leftover.push(dst.display().to_string());
+                }
+            }
+            Err(e) => return Err(format!("移走 {} 失败：{e}（是否有服务端进程还占着存档？）", t.display())),
+        }
+    }
+    Ok(json!({
+        "reset": name,
+        "removed": renamed.iter().filter(|p| !leftover.contains(p)).count(),
+        "leftover": leftover,
+    }))
 }

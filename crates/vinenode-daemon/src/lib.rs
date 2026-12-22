@@ -1,3 +1,4 @@
+pub mod addons;
 pub mod builder;
 pub mod config;
 pub mod network;

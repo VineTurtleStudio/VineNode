@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupSchedule, BackupsData, fmtBytes, ServiceStatus } from './api';
+import { api, BackupSchedule, BackupsData, fmtBytes, getRconConfig, RconConfig, rconCall, ServiceStatus, WorldsData } from './api';
 
 type Props = {
   service: ServiceStatus;
@@ -33,6 +33,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const [sched, setSched] = useState<BackupSchedule | null>(null);
   const [schedDraft, setSchedDraft] = useState<{ enabled: boolean; interval_hours: number; keep: number } | null>(null);
   const [schedErr, setSchedErr] = useState('');
+  const [rconCfg, setRconCfg] = useState<RconConfig | null>(null);
+  const [worlds, setWorlds] = useState<WorldsData | null>(null);
 
   const load = useCallback(async () => {
     const res = await api.backups(service.id);
@@ -52,6 +54,9 @@ export default function BackupView({ service, onNotice, ask }: Props) {
       setSched(null);
       setSchedErr(s.error ?? '读取定时备份设置失败');
     }
+    const w = await api.worlds(service.id);
+    if (w.ok && w.data) setWorlds(w.data as WorldsData);
+    setRconCfg(await getRconConfig(service.id));
   }, [service.id]);
 
   useEffect(() => {
@@ -89,17 +94,64 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     await load();
   };
 
+  const running = service.pid != null && service.status !== 'external';
+  const hotReady = running && !!rconCfg?.enabled;
+
   const create = async () => {
     setBusy(true);
+    let rconUsed: RconConfig | null = null;
+    let rconWarn = '';
+    // 运行中且开了 RCON：先 save-off + save-all flush 让世界彻底写盘，再打包，最后恢复自动保存
+    if (hotReady && rconCfg) {
+      const off = await rconCall(rconCfg.port, rconCfg.password, 'save-off');
+      if (off.ok) {
+        await rconCall(rconCfg.port, rconCfg.password, 'save-all flush');
+        await new Promise((r) => window.setTimeout(r, 900));
+        rconUsed = rconCfg;
+      } else {
+        rconWarn = off.error ?? '';
+      }
+    }
     const res = await api.createBackup(service.id);
+    if (rconUsed) {
+      await rconCall(rconUsed.port, rconUsed.password, 'save-on');
+    }
     setBusy(false);
     if (!res.ok) {
       onNotice(res.error ?? '备份失败');
       return;
     }
-    onNotice(`已创建 ${res.data.file}（${fmtBytes(res.data.bytes)}，${res.data.files} 个文件）`);
+    onNotice(
+      rconUsed
+        ? `已完成热备份 ${res.data.file}（${fmtBytes(res.data.bytes)}，已先 save-off / save-all flush，完成后已恢复自动保存）`
+        : `已创建 ${res.data.file}（${fmtBytes(res.data.bytes)}，${res.data.files} 个文件）${rconWarn ? `；RCON 不可用（${rconWarn}），按普通方式直接压缩` : ''}`,
+    );
     await load();
   };
+
+  const askResetWorld = () =>
+    ask({
+      title: '重置主世界？',
+      body: '将删除当前主世界目录（以及 Paper 的 _nether / _the_end 维度），下次启动重新生成一个全新的世界，玩家建筑和地图都会消失。服务必须先停止；强烈建议先点上面的「立即备份世界」。',
+      confirmLabel: '清空并重置世界',
+      danger: true,
+      onConfirm: async () => {
+        setBusy(true);
+        const res = await api.worldReset(service.id);
+        setBusy(false);
+        if (!res.ok) {
+          onNotice(res.error ?? '重置世界失败');
+          return;
+        }
+        const left = (res.data.leftover as string[] | undefined) ?? [];
+        if (left.length > 0) {
+          onNotice(`已重置世界；有 ${left.length} 个旧目录没删掉（被占用），留在服务端目录里：${left.join('、')}`);
+        } else {
+          onNotice(`已重置世界 ${res.data.reset}，下次启动会生成新世界。`);
+        }
+        await load();
+      },
+    });
 
   const askRestore = (file: string) =>
     ask({
@@ -214,9 +266,15 @@ export default function BackupView({ service, onNotice, ask }: Props) {
         </p>
         {error && <div className="warn-box">{error}</div>}
         <div className="card-foot">
-          <span className="hint">服务状态：{service.status === 'running' ? '运行中（可创建备份；恢复需先停止）' : '已停止'}</span>
+          <span className="hint">
+            {hotReady
+              ? '服务运行中且已启用 RCON：点击会先 save-off、save-all flush，再打包，完成后自动恢复保存'
+              : service.status === 'running'
+                ? '服务运行中：直接打包目录（跳过 session.lock）；启用 RCON 后可用一致性热备份'
+                : '服务已停止，可创建备份与恢复'}
+          </span>
           <button className="btn primary" disabled={busy} onClick={() => void create()}>
-            {busy ? '备份中…' : '立即备份世界'}
+            {busy ? '备份中…' : hotReady ? '立即热备份世界' : '立即备份世界'}
           </button>
         </div>
         {data && data.items.length === 0 && <div className="empty">还没有备份。</div>}
@@ -248,6 +306,50 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                     <button className="btn small danger" onClick={() => askDelete(b.file)}>
                       删除
                     </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+      <section className="card">
+        <h3>
+          世界存档 <span className="hint">{worlds ? `主世界：${worlds.main}` : ''}</span>
+        </h3>
+        <p className="hint">列出工作目录里的世界目录（含 Paper 的下界 / 末地维度）及其占用。需要重新开图时用「重置主世界」，服务必须处于已停止状态。</p>
+        {worlds && worlds.items.length === 0 && <div className="empty">还没有生成过世界。</div>}
+        {worlds && worlds.items.length > 0 && (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>世界目录</th>
+                <th style={{ width: 110 }}>大小</th>
+                <th style={{ width: 150 }}>最后修改</th>
+                <th style={{ width: 100 }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {worlds.items.map((w) => (
+                <tr key={w.name}>
+                  <td className="mono">
+                    {w.name}
+                    {w.is_main && <span className="tag tag-dirty">主世界</span>}
+                  </td>
+                  <td>{fmtBytes(w.bytes)}</td>
+                  <td>{w.modified ?? '—'}</td>
+                  <td>
+                    {w.is_main && (
+                      <button
+                        className="btn small danger"
+                        disabled={busy || (service.status !== 'stopped' && service.status !== 'crashed')}
+                        title={service.status !== 'stopped' && service.status !== 'crashed' ? '请先停止服务' : ''}
+                        onClick={askResetWorld}
+                      >
+                        重置
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
