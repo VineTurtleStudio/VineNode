@@ -153,7 +153,57 @@ export default function CreateView({ onDone, onNotice }: Props) {
   };
 
   // ================= Minecraft form =================
-  const [mcMode, setMcMode] = useState<'simple' | 'advanced'>('simple');
+  const [mcMode, setMcMode] = useState<'simple' | 'advanced' | 'import'>('simple');
+  // ---- import existing server dir ----
+  const [imp, setImp] = useState({ dir: '', id: '', name: '', jar: '', port: '', xms: '2G', xmx: '4G', java: '', eula: false, autostart: false, start: false });
+  const [impScan, setImpScan] = useState<any | null>(null);
+  const [impBusy, setImpBusy] = useState(false);
+  const [impError, setImpError] = useState('');
+  const scanImport = async () => {
+    setImpBusy(true);
+    setImpError('');
+    const r = await api.importScan(imp.dir.trim());
+    setImpBusy(false);
+    if (!r.ok || !r.data) {
+      setImpScan(null);
+      setImpError(r.error ?? '扫描失败');
+      return;
+    }
+    const d = r.data;
+    setImpScan(d);
+    setImp((prev) => ({
+      ...prev,
+      id: d.suggest_id ?? '',
+      name: d.suggest_name ?? '',
+      jar: d.jar ?? '',
+      port: String(d.port ?? 25565),
+      java: '',
+    }));
+  };
+  const submitImport = async () => {
+    setImpBusy(true);
+    setImpError('');
+    const r = await api.importService({
+      id: imp.id.trim(),
+      name: imp.name.trim(),
+      dir: imp.dir.trim(),
+      jar: imp.jar,
+      port: Number(imp.port) || 25565,
+      xms: imp.xms,
+      xmx: imp.xmx,
+      java: imp.java,
+      eula: imp.eula,
+      autostart: imp.autostart,
+      start_after: imp.start,
+    });
+    setImpBusy(false);
+    if (!r.ok) {
+      setImpError(r.error ?? '导入失败');
+      return;
+    }
+    onNotice(`已导入服务「${imp.name || imp.id}」，可在服务页查看`);
+    onDone();
+  };
   const [services, setServices] = useState<ServiceStatus[]>([]);
   const [simple, setSimple] = useState<{ name: string; play: 'vanilla' | 'paper' | 'fabric'; mem: number; eula: boolean }>({
     name: '',
@@ -660,6 +710,9 @@ export default function CreateView({ onDone, onNotice }: Props) {
         <section className="card simple-build">
           <h3>
             一键搭建 Minecraft 服务器
+            <button className="link-btn" onClick={() => setMcMode('import')}>
+              导入已有服务端目录
+            </button>
             <button className="link-btn" onClick={() => setMcMode('advanced')}>
               切换到高级模式（自定义端口 / 目录 / 难度 / MOTD 等）
             </button>
@@ -786,6 +839,126 @@ export default function CreateView({ onDone, onNotice }: Props) {
         </section>
       )}
 
+      {/* ---------------- Minecraft：导入已有服务端目录 ---------------- */}
+      {kind === 'mc' && mcMode === 'import' && (
+        <section className="card import-card">
+          <h3>
+            导入已有服务端
+            <button className="link-btn" onClick={() => setMcMode('simple')}>
+              返回简易模式
+            </button>
+            <button className="link-btn" onClick={() => setMcMode('advanced')}>
+              从零新建
+            </button>
+          </h3>
+          <p className="hint">
+            目录里已经有搭好的服务端（Paper / Fabric / Forge / Arclight 等）时用这里：自动识别 jar、端口、世界与 Java，只登记进 VineNode，<b>不会改动里面的文件</b>（除非勾选补写缺失的 eula.txt）。
+          </p>
+          <div className="import-path">
+            <input
+              className="txt"
+              value={imp.dir}
+              placeholder="服务端目录，例如 C:\VineTurtleStudio\MinecraftServer"
+              onChange={(e) => {
+                setImp({ ...imp, dir: e.target.value });
+                setImpScan(null);
+              }}
+            />
+            <button className="btn" disabled={impBusy || !imp.dir.trim()} onClick={() => void scanImport()}>
+              {impBusy ? '扫描中…' : '扫描目录'}
+            </button>
+          </div>
+          {impError && <div className="warn-box">{impError}</div>}
+          {impScan && (
+            <>
+              <div className="import-facts">
+                <div><span>服务端类型</span><b>{impScan.loader}</b></div>
+                <div><span>启动 jar</span><b>{impScan.jar ?? '未识别'}</b></div>
+                <div><span>游戏版本</span><b>{impScan.mc_version ?? '未知'}</b></div>
+                <div><span>监听端口</span><b>{impScan.port}</b></div>
+                <div><span>主世界</span><b>{impScan.level_name}</b></div>
+                <div><span>目录现状</span><b>{[impScan.worlds?.length ? `${impScan.worlds.length} 个世界` : '无世界', impScan.has_plugins ? '有插件' : '', impScan.has_mods ? '有模组' : ''].filter(Boolean).join(' · ')}</b></div>
+                <div><span>EULA</span><b>{impScan.eula_ok ? '已同意' : '未同意'}</b></div>
+                <div><span>最低 Java</span><b>Java {impScan.need_java}</b></div>
+              </div>
+              {impScan.managed_by?.length > 0 && (
+                <div className="warn-box">目录 {impScan.dir} 已被服务「{impScan.managed_by.join('、')}」托管，不需要重复导入。</div>
+              )}
+              {impScan.jars?.length > 1 && (
+                <div className="field">
+                  <label>选择启动 jar（识别到多个）</label>
+                  <select value={imp.jar} onChange={(e) => setImp({ ...imp, jar: e.target.value })}>
+                    {impScan.jars.map((j: any) => (
+                      <option key={j.name} value={j.name}>
+                        {j.name}（{j.kind}，{(j.bytes / 1024 / 1024).toFixed(1)} MB）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="form-grid">
+                <div className="field">
+                  <label>服务标识</label>
+                  <input className="txt" value={imp.id} onChange={(e) => setImp({ ...imp, id: e.target.value.trim().toLowerCase() })} />
+                  <span className="hint">小写字母/数字/-/_，2–24 位</span>
+                </div>
+                <div className="field">
+                  <label>显示名称</label>
+                  <input className="txt" value={imp.name} onChange={(e) => setImp({ ...imp, name: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>监听端口</label>
+                  <input className="txt" type="number" min={1} max={65535} value={imp.port} onChange={(e) => setImp({ ...imp, port: e.target.value })} />
+                  <span className="hint">需与 server.properties 一致，仅用于健康检查</span>
+                </div>
+                <div className="field">
+                  <label>Java 运行时</label>
+                  <select value={imp.java} onChange={(e) => setImp({ ...imp, java: e.target.value })}>
+                    <option value="">自动选择满足要求的最新 Java</option>
+                    {(impScan.javas ?? []).map((j: any) => (
+                      <option key={j.path} value={j.path}>
+                        Java {j.major}（{j.version}）{j.ok ? '' : ' · 版本偏低'} — {j.path}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>初始内存 Xms</label>
+                  <input className="txt" value={imp.xms} onChange={(e) => setImp({ ...imp, xms: e.target.value.toUpperCase() })} />
+                </div>
+                <div className="field">
+                  <label>最大内存 Xmx</label>
+                  <input className="txt" value={imp.xmx} onChange={(e) => setImp({ ...imp, xmx: e.target.value.toUpperCase() })} />
+                </div>
+              </div>
+              <label className="check-row">
+                <input type="checkbox" checked={imp.autostart} onChange={(e) => setImp({ ...imp, autostart: e.target.checked })} />
+                <span>VineNode 启动时自动启动这个服务</span>
+              </label>
+              <label className="check-row">
+                <input type="checkbox" checked={imp.start} onChange={(e) => setImp({ ...imp, start: e.target.checked })} />
+                <span>导入后立即启动（若该目录已有一个进程在跑，请先停掉，否则会端口冲突）</span>
+              </label>
+              {!impScan.eula_ok && (
+                <label className="check-row">
+                  <input type="checkbox" checked={imp.eula} onChange={(e) => setImp({ ...imp, eula: e.target.checked })} />
+                  <span>该目录的 eula.txt 尚未同意 EULA，我同意并让 VineNode 补写 eula.txt</span>
+                </label>
+              )}
+              <div className="card-foot">
+                <button
+                  className="btn primary"
+                  disabled={impBusy || !impScan.has_jar || impScan.managed_by?.length > 0 || (!impScan.eula_ok && !imp.eula)}
+                  onClick={() => void submitImport()}
+                >
+                  {impBusy ? '导入中…' : '导入为托管服务'}
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
       {/* ---------------- Minecraft（高级模式） ---------------- */}
       {kind === 'mc' && mcMode === 'advanced' && (
         <>
@@ -794,6 +967,9 @@ export default function CreateView({ onDone, onNotice }: Props) {
               版本与加载器
               <button className="link-btn" onClick={() => setMcMode('simple')}>
                 返回简易模式
+              </button>
+              <button className="link-btn" onClick={() => setMcMode('import')}>
+                导入已有服务端
               </button>
               <span className="hint">选择服务端内核；不可用的加载器会置灰并说明原因</span>
             </h3>

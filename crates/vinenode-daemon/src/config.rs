@@ -550,3 +550,65 @@ pub fn reset_world(cfg: &ServiceConfig) -> Result<Value, String> {
         "leftover": leftover,
     }))
 }
+
+fn valid_world_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 32 {
+        return Err("世界名长度应为 1–32 个字符".into());
+    }
+    if !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("世界名只能用字母、数字、- 和 _".into());
+    }
+    Ok(())
+}
+
+/// 删除一个非主世界（含它的 `_nether` / `_the_end` 维度目录）。调用方保证服务未运行。
+pub fn delete_world(cfg: &ServiceConfig, name: &str) -> Result<Value, String> {
+    let n = name.trim();
+    valid_world_name(n)?;
+    let wd = Path::new(&cfg.workdir);
+    let main = world_dir(cfg);
+    let main_name = main.file_name().and_then(|x| x.to_str()).unwrap_or("world").to_string();
+    if n == main_name {
+        return Err("主世界不能直接删除，请用「重置主世界」".into());
+    }
+    let dir = wd.join(n);
+    if !dir.join("level.dat").is_file() {
+        return Err(format!("没有找到世界 '{n}'（目录里缺少 level.dat）"));
+    }
+    let mut targets = vec![dir];
+    for suffix in ["_nether", "_the_end"] {
+        let sib = wd.join(format!("{n}{suffix}"));
+        if sib.is_dir() {
+            targets.push(sib);
+        }
+    }
+    let mut removed = Vec::new();
+    for t in targets {
+        std::fs::remove_dir_all(&t).map_err(|e| format!("删除 {} 失败：{e}（是否有进程占用？）", t.display()))?;
+        removed.push(t.display().to_string());
+    }
+    Ok(json!({ "deleted": n, "removed": removed }))
+}
+
+/// 新建一个世界：不会立即生成，而是把 `level-name` 切到新名字（可选设置 `level-seed`），
+/// 下次启动服务端时由服务端自己生成。原世界目录保留不动。调用方保证服务未运行。
+pub fn create_world(cfg: &ServiceConfig, name: &str, seed: Option<&str>) -> Result<Value, String> {
+    let n = name.trim();
+    valid_world_name(n)?;
+    let wd = Path::new(&cfg.workdir);
+    if wd.join(n).exists() {
+        return Err(format!("目录里已经有 '{n}' 了，换一个名字"));
+    }
+    let mut changes = BTreeMap::new();
+    changes.insert("level-name".to_string(), n.to_string());
+    let seed_clean = seed.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(seed) = &seed_clean {
+        if seed.len() > 64 || !seed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            return Err("种子只能包含字母、数字和 - _ .（留空则随机）".into());
+        }
+        changes.insert("level-seed".to_string(), seed.clone());
+    }
+    let res = write_props(cfg, &changes)?;
+    Ok(json!({ "level_name": n, "seed": seed_clean, "applied": res["applied"], "note": "下次启动服务端时会生成新世界" }))
+}

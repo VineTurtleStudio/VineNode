@@ -35,6 +35,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const [schedErr, setSchedErr] = useState('');
   const [rconCfg, setRconCfg] = useState<RconConfig | null>(null);
   const [worlds, setWorlds] = useState<WorldsData | null>(null);
+  const [newWorld, setNewWorld] = useState({ name: '', seed: '' });
+  const [worldBusy, setWorldBusy] = useState(false);
 
   const load = useCallback(async () => {
     const res = await api.backups(service.id);
@@ -152,6 +154,40 @@ export default function BackupView({ service, onNotice, ask }: Props) {
         await load();
       },
     });
+
+  const askDeleteWorld = (name: string) =>
+    ask({
+      title: `删除世界 ${name}？`,
+      body: '会删除这个世界的文件夹（以及它的 _nether / _the_end 维度），无法恢复。如果它当前正被 level-name 使用，请先在上方切换世界。服务必须先停止。',
+      confirmLabel: '删除世界',
+      danger: true,
+      onConfirm: async () => {
+        setWorldBusy(true);
+        const res = await api.worldDelete(service.id, name);
+        setWorldBusy(false);
+        if (!res.ok) {
+          onNotice(res.error ?? '删除世界失败');
+          return;
+        }
+        onNotice(`已删除世界 ${name}`);
+        await load();
+      },
+    });
+
+  const submitCreateWorld = async () => {
+    const name = newWorld.name.trim();
+    if (!name) return;
+    setWorldBusy(true);
+    const res = await api.worldCreate(service.id, name, newWorld.seed.trim() || undefined);
+    setWorldBusy(false);
+    if (!res.ok) {
+      onNotice(res.error ?? '新建世界失败');
+      return;
+    }
+    onNotice(`已切换到新世界 ${name}（种子 ${res.data?.seed ?? '随机'}），下次启动服务端时生成。`);
+    setNewWorld({ name: '', seed: '' });
+    await load();
+  };
 
   const askRestore = (file: string) =>
     ask({
@@ -318,7 +354,37 @@ export default function BackupView({ service, onNotice, ask }: Props) {
         <h3>
           世界存档 <span className="hint">{worlds ? `主世界：${worlds.main}` : ''}</span>
         </h3>
-        <p className="hint">列出工作目录里的世界目录（含 Paper 的下界 / 末地维度）及其占用。需要重新开图时用「重置主世界」，服务必须处于已停止状态。</p>
+        <p className="hint">
+          列出工作目录里的世界目录（含 Paper 的下界 / 末地维度）及其占用。需要重新开图时用「重置主世界」或「新建世界」，服务必须处于已停止状态。
+        </p>
+        <div className="card-foot world-new">
+          <div className="field grow">
+            <label>新建世界（切换 level-name，下次启动生成）</label>
+            <input
+              className="txt"
+              placeholder="世界名，例如 world2 / survival"
+              value={newWorld.name}
+              onChange={(e) => setNewWorld({ ...newWorld, name: e.target.value.trim() })}
+            />
+          </div>
+          <div className="field">
+            <label>种子（选填，留空随机）</label>
+            <input
+              className="txt"
+              placeholder="例如 1234567890"
+              value={newWorld.seed}
+              onChange={(e) => setNewWorld({ ...newWorld, seed: e.target.value.trim() })}
+            />
+          </div>
+          <button
+            className="btn primary"
+            disabled={worldBusy || !newWorld.name.trim() || (service.status !== 'stopped' && service.status !== 'crashed')}
+            title={service.status !== 'stopped' && service.status !== 'crashed' ? '请先停止服务' : ''}
+            onClick={() => void submitCreateWorld()}
+          >
+            新建世界
+          </button>
+        </div>
         {worlds && worlds.items.length === 0 && <div className="empty">还没有生成过世界。</div>}
         {worlds && worlds.items.length > 0 && (
           <table className="tbl">
@@ -340,14 +406,23 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                   <td>{fmtBytes(w.bytes)}</td>
                   <td>{w.modified ?? '—'}</td>
                   <td>
-                    {w.is_main && (
+                    {w.is_main ? (
                       <button
                         className="btn small danger"
-                        disabled={busy || (service.status !== 'stopped' && service.status !== 'crashed')}
+                        disabled={busy || worldBusy || (service.status !== 'stopped' && service.status !== 'crashed')}
                         title={service.status !== 'stopped' && service.status !== 'crashed' ? '请先停止服务' : ''}
                         onClick={askResetWorld}
                       >
                         重置
+                      </button>
+                    ) : (
+                      <button
+                        className="btn small danger"
+                        disabled={worldBusy || (service.status !== 'stopped' && service.status !== 'crashed')}
+                        title={service.status !== 'stopped' && service.status !== 'crashed' ? '请先停止服务' : '删除这个世界'}
+                        onClick={() => askDeleteWorld(w.name)}
+                      >
+                        删除
                       </button>
                     )}
                   </td>

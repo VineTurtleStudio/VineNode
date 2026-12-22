@@ -65,9 +65,19 @@ pub enum Request {
     AddonSearch { id: String, query: String },
     AddonInstall { id: String, project_id: String },
     AddonInstallUrl { id: String, url: String, filename: String },
+    /// Ask Modrinth (by sha1) whether installed plugins/mods have a newer compatible version; update one in place.
+    AddonCheckUpdates { id: String },
+    AddonUpdate { id: String, file: String },
     /// World directories with sizes; reset the main world (service must be stopped).
     Worlds { id: String },
     WorldReset { id: String },
+    /// Delete a non-main world (service must be stopped).
+    WorldDelete { id: String, name: String },
+    /// Create a new world by switching `level-name` / `level-seed` (generated on next start).
+    WorldCreate { id: String, name: String, #[serde(default)] seed: Option<String> },
+    /// Scan an existing server directory to import it as a managed service.
+    ImportScan { dir: String },
+    ImportService { spec: Value },
     /// Read whitelist / ops / banned players / banned IPs (Minecraft services).
     Players { id: String },
     /// Player management: whitelist-add | whitelist-remove | op | deop | ban | pardon | ban-ip | unban-ip.

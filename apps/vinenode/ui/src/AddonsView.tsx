@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AddonSearchData, AddonsData, api, fmtBytes, ModrinthHit, ServiceStatus } from './api';
+import { AddonSearchData, AddonsData, AddonUpdateItem, api, fmtBytes, ModrinthHit, ServiceStatus } from './api';
 
 type Props = {
   service: ServiceStatus;
@@ -23,6 +23,12 @@ export default function AddonsView({ service, onNotice, ask, onChanged }: Props)
   const [url, setUrl] = useState('');
   const [urlName, setUrlName] = useState('');
   const [urlBusy, setUrlBusy] = useState(false);
+
+  // ---- update check (Modrinth sha1 lookup) ----
+  const [updChecking, setUpdChecking] = useState(false);
+  const [updMap, setUpdMap] = useState<Record<string, AddonUpdateItem>>({});
+  const [updNote, setUpdNote] = useState('');
+  const [updating, setUpdating] = useState('');
 
   const load = useCallback(async () => {
     const res = await api.addons(service.id);
@@ -118,6 +124,40 @@ export default function AddonsView({ service, onNotice, ask, onChanged }: Props)
       },
     });
 
+  const checkUpdates = async () => {
+    setUpdChecking(true);
+    setUpdNote('');
+    const res = await api.addonCheckUpdates(service.id);
+    setUpdChecking(false);
+    if (!res.ok || !res.data) {
+      onNotice(res.error ?? '检查更新失败');
+      return;
+    }
+    const list = (res.data.updates ?? []) as AddonUpdateItem[];
+    const map: Record<string, AddonUpdateItem> = {};
+    for (const u of list) map[u.file] = u;
+    setUpdMap(map);
+    setUpdNote(list.length === 0 ? '已是最新：Modrinth 上没有查到适配当前版本的新版本。' : `发现 ${list.length} 个可更新。`);
+  };
+
+  const updateOne = async (file: string) => {
+    setUpdating(file);
+    const res = await api.addonUpdate(service.id, file);
+    setUpdating('');
+    if (!res.ok) {
+      onNotice(res.error ?? '更新失败');
+      return;
+    }
+    onNotice(`已更新 ${res.data?.file ?? file} 到 ${res.data?.version ?? '新版'}，${running ? '重启服务后生效' : '下次启动生效'}`);
+    setUpdMap((m) => {
+      const n = { ...m };
+      delete n[file];
+      return n;
+    });
+    setPending(true);
+    await load();
+  };
+
   const restartNow = async () => {
     const r = await api.restart(service.id);
     if (!r.ok) {
@@ -156,7 +196,13 @@ export default function AddonsView({ service, onNotice, ask, onChanged }: Props)
       <section className="card">
         <h3>
           已安装 <span className="hint">{data ? `${data.items.length} 个` : ''}</span>
+          {data && data.items.length > 0 && (
+            <button className="link-btn" disabled={updChecking} onClick={() => void checkUpdates()}>
+              {updChecking ? '正在向 Modrinth 核对…' : '检查更新'}
+            </button>
+          )}
         </h3>
+        {updNote && <div className="adopt-note">{updNote}</div>}
         {data && data.items.length === 0 && <div className="empty">还没有安装任何{data.kind === 'mods' ? '模组' : '插件'}。</div>}
         {data && data.items.length > 0 && (
           <table className="tbl">
@@ -170,15 +216,29 @@ export default function AddonsView({ service, onNotice, ask, onChanged }: Props)
               </tr>
             </thead>
             <tbody>
-              {data.items.map((it) => (
+              {data.items.map((it) => {
+                const upd = updMap[it.name];
+                return (
                 <tr key={it.name}>
-                  <td className="mono">{it.name.replace(/\.disabled$/i, '')}</td>
+                  <td className="mono">
+                    {it.name.replace(/\.disabled$/i, '')}
+                    {upd && (
+                      <span className="upd-tag" title={`新版 ${upd.latest_file}`}>
+                        可更新 → {upd.version}
+                      </span>
+                    )}
+                  </td>
                   <td>
                     <span className={`chip ${it.enabled ? 'on' : ''}`}>{it.enabled ? '启用' : '已禁用'}</span>
                   </td>
                   <td>{fmtBytes(it.bytes)}</td>
                   <td>{it.modified ?? '—'}</td>
                   <td>
+                    {upd && (
+                      <button className="btn small primary" disabled={updating !== ''} onClick={() => void updateOne(it.name)}>
+                        {updating === it.name ? '更新中…' : '更新'}
+                      </button>
+                    )}
                     <button className="btn small" disabled={busy} onClick={() => void toggle(it.name)}>
                       {it.enabled ? '禁用' : '启用'}
                     </button>
@@ -187,7 +247,8 @@ export default function AddonsView({ service, onNotice, ask, onChanged }: Props)
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}

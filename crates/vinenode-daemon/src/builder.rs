@@ -1317,6 +1317,242 @@ fn install_custom(daemon: &Arc<Daemon>, job: &JobRef, spec: &Value) -> Result<Va
     Ok(json!({"service_id": id, "dir": dir.display().to_string(), "port": port, "started": start_after}))
 }
 
+// ---------- Import an existing Minecraft server directory ----------
+
+fn jar_kind(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if !n.ends_with(".jar") || n.starts_with('.') {
+        return None;
+    }
+    let stem = &n[..n.len() - 4];
+    if stem.starts_with("paper") {
+        Some("Paper")
+    } else if stem.starts_with("purpur") {
+        Some("Purpur")
+    } else if stem.starts_with("spigot") {
+        Some("Spigot")
+    } else if stem.starts_with("fabric-server") {
+        Some("Fabric")
+    } else if stem.starts_with("arclight") {
+        Some("Arclight")
+    } else if stem.starts_with("neoforge") {
+        Some("NeoForge")
+    } else if stem.starts_with("forge") {
+        Some("Forge")
+    } else if stem.starts_with("minecraft_server") || stem == "server" || stem.contains("vanilla") {
+        Some("原版")
+    } else {
+        None
+    }
+}
+
+fn read_prop_map(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn suggest_id_for_dir(dir: &Path) -> String {
+    let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("mc").to_ascii_lowercase();
+    let mut s = String::new();
+    let mut last_dash = false;
+    for c in base.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            s.push(c);
+            last_dash = false;
+        } else if !last_dash && !s.is_empty() {
+            s.push('-');
+            last_dash = true;
+        }
+    }
+    let s = s.trim_matches('-').to_string();
+    let s: String = s.chars().take(24).collect();
+    if s.len() < 2 {
+        "mc-import".into()
+    } else {
+        s
+    }
+}
+
+/// 扫描一个已有服务端目录，返回识别信息（jar、服务端类型、MC 版本、端口、EULA、世界目录、可用 Java）。
+pub fn import_scan(data_dir: &Path, dir_raw: &str) -> Result<Value, String> {
+    let raw = dir_raw.trim();
+    if raw.is_empty() {
+        return Err("请填写服务端目录".into());
+    }
+    let dir = PathBuf::from(raw);
+    if !dir.is_dir() {
+        return Err(format!("目录不存在：{}", dir.display()));
+    }
+    let mut jars: Vec<(String, String, u64)> = Vec::new();
+    let mut worlds: Vec<String> = Vec::new();
+    let mut has_mods = false;
+    let mut has_plugins = false;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let p = e.path();
+            if p.is_dir() {
+                if p.join("level.dat").is_file() {
+                    worlds.push(name);
+                } else if name == "mods" {
+                    has_mods = true;
+                } else if name == "plugins" {
+                    has_plugins = true;
+                }
+                continue;
+            }
+            if let Some(kind) = jar_kind(&name) {
+                jars.push((kind.to_string(), name, e.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+    }
+    jars.sort_by(|a, b| b.2.cmp(&a.2));
+    let (loader, jar) = match jars.first() {
+        Some((k, n, _)) => (k.clone(), Some(n.clone())),
+        None => ("未知".to_string(), None),
+    };
+    let mc_version = jar.as_deref().and_then(crate::addons::version_from_jar_name);
+    let props = read_prop_map(&dir.join("server.properties"));
+    let port = props.get("server-port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(25565);
+    let level_name = props.get("level-name").cloned().unwrap_or_else(|| "world".into());
+    let motd = props.get("motd").cloned().unwrap_or_default();
+    let eula_text = std::fs::read_to_string(dir.join("eula.txt")).unwrap_or_default();
+    let eula_ok = eula_text.to_ascii_lowercase().contains("eula=true");
+    let need_java = mc_version.as_deref().map(min_java_for_mc).unwrap_or(21);
+    let javas: Vec<Value> = probe_javas(data_dir)
+        .into_iter()
+        .map(|j| json!({ "path": j.path, "version": j.version, "major": j.major, "ok": j.major >= need_java }))
+        .collect();
+    let has_jar = jar.is_some();
+    let has_start_script = ["start.bat", "run.bat", "start.sh", "start.cmd"].iter().any(|s| dir.join(s).is_file());
+    Ok(json!({
+        "dir": dir.display().to_string(),
+        "suggest_id": suggest_id_for_dir(&dir),
+        "suggest_name": dir.file_name().and_then(|n| n.to_str()).unwrap_or("Minecraft 服务端"),
+        "loader": loader,
+        "jar": jar,
+        "has_jar": has_jar,
+        "jars": jars.iter().map(|(k, n, sz)| json!({"kind": k, "name": n, "bytes": sz})).collect::<Vec<_>>(),
+        "mc_version": mc_version,
+        "port": port,
+        "level_name": level_name,
+        "motd": motd,
+        "eula_ok": eula_ok,
+        "need_java": need_java,
+        "javas": javas,
+        "worlds": worlds,
+        "has_mods": has_mods,
+        "has_plugins": has_plugins,
+        "has_start_script": has_start_script,
+    }))
+}
+
+/// 把已有服务端目录登记为服务：不改动目录里的任何文件（除非用户明确同意补写缺失的 eula.txt），
+/// 只写 `service.toml`。
+pub fn import_service(daemon: &Arc<Daemon>, spec: &Value) -> Result<Value, String> {
+    let id = parse_id(spec)?;
+    let name = parse_name(spec, &id);
+    let dir = parse_dir(spec)?;
+    if !dir.is_dir() {
+        return Err(format!("目录不存在：{}", dir.display()));
+    }
+    let scanned = import_scan(&daemon.data_dir, &dir.display().to_string())?;
+    let mut jar = spec["jar"].as_str().unwrap_or("").trim().to_string();
+    if jar.is_empty() {
+        jar = scanned["jar"].as_str().unwrap_or("").to_string();
+    }
+    if jar.is_empty() {
+        return Err("目录里没有找到可识别的服务端 jar，请手动填写 jar 文件名".into());
+    }
+    if jar.contains('/') || jar.contains('\\') || jar.contains("..") || !jar.to_lowercase().ends_with(".jar") {
+        return Err("服务端 jar 文件名不合法".into());
+    }
+    if !dir.join(&jar).is_file() {
+        return Err(format!("目录里找不到 {jar}"));
+    }
+    let port: u16 = spec["port"]
+        .as_u64()
+        .or_else(|| spec["port"].as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| scanned["port"].as_u64())
+        .unwrap_or(25565)
+        .try_into()
+        .map_err(|_| "端口超出范围")?;
+    if port == 0 {
+        return Err("端口不能为 0".into());
+    }
+    let xms = parse_mem(spec, "xms", "1G");
+    let xmx = parse_mem(spec, "xmx", "2G");
+    check_mem(&xms, &xmx)?;
+    let eula_ok = scanned["eula_ok"].as_bool().unwrap_or(false);
+    let accept_eula = spec["accept_eula"].as_bool().or_else(|| spec["eula"].as_bool()).unwrap_or(false);
+    if !eula_ok {
+        if !accept_eula {
+            return Err("该目录的 eula.txt 尚未同意 EULA，请勾选同意后再导入".into());
+        }
+        let eula = "#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\r\neula=true\r\n";
+        std::fs::write(dir.join("eula.txt"), eula).map_err(|e| format!("写入 eula.txt 失败：{e}"))?;
+    }
+    // Java：指定了就解析它，否则从探测结果里挑满足版本要求的最新 Java
+    let wanted_java = spec["java"].as_str().unwrap_or("").trim();
+    let java_path: String = if !wanted_java.is_empty() {
+        let (p, _) = resolve_java(&daemon.data_dir, wanted_java)?;
+        p.display().to_string()
+    } else {
+        let need = scanned["need_java"].as_u64().unwrap_or(21) as u32;
+        let best = probe_javas(&daemon.data_dir).into_iter().find(|j| j.major >= need);
+        match best {
+            Some(j) => j.path,
+            None => {
+                return Err(format!(
+                    "本机没有找到满足要求的 Java（需要 Java {need} 或更高）。请先在向导里下载 Java，或在下面手动选择 Java。"
+                ))
+            }
+        }
+    };
+    let autostart = spec["autostart"].as_bool().unwrap_or(false);
+    let start_after = spec["start_after"].as_bool().unwrap_or(false);
+    let cfg = ServiceConfig {
+        id: id.clone(),
+        name,
+        kind: ServiceKind::McJava,
+        workdir: dir.display().to_string(),
+        launch: Launch {
+            java: Some(java_path.clone()),
+            jar: Some(format!("{jar}")),
+            xms: Some(xms.clone()),
+            xmx: Some(xmx.clone()),
+            ..Default::default()
+        },
+        restart: base_restart(),
+        health: Health { port: Some(port), startup_pattern: Some("Done (".into()), startup_timeout_secs: 180 },
+        control: Control { stop_command: Some("stop".into()), stop_timeout_secs: 60 },
+        autostart: Autostart { enabled: autostart, trigger: "logon".into() },
+        terminal: TerminalMode::Pipe,
+    };
+    daemon.register_service(cfg, start_after)?;
+    Ok(json!({
+        "service_id": id,
+        "dir": dir.display().to_string(),
+        "jar": jar,
+        "port": port,
+        "java": java_path,
+        "eula_written": !eula_ok && accept_eula,
+        "started": start_after,
+        "restart_required": false,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

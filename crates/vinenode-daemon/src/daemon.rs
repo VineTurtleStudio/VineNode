@@ -442,6 +442,35 @@ impl Daemon {
                 },
                 None => Response::err(format!("unknown service '{id}'")),
             },
+            Request::AddonCheckUpdates { id } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    match tokio::task::spawn_blocking(move || crate::addons::check_updates(&cfg)).await {
+                        Ok(Ok(v)) => Response::ok(v),
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::AddonUpdate { id, file } => match self.cfg_of(&id) {
+                Some(cfg) => {
+                    if cfg.kind != vinenode_core::ServiceKind::McJava {
+                        return Response::err("插件/模组管理只支持 Minecraft 服务");
+                    }
+                    match tokio::task::spawn_blocking(move || crate::addons::update_addon(&cfg, &file)).await {
+                        Ok(Ok(v)) => {
+                            audit(&self.data_dir, &id, &format!("addon update: {} -> {} ({})", v["old_file"].as_str().unwrap_or(""), v["file"].as_str().unwrap_or(""), v["version"].as_str().unwrap_or("")));
+                            Response::ok(v)
+                        }
+                        Ok(Err(e)) => Response::err(e),
+                        Err(e) => Response::err(format!("task failed: {e}")),
+                    }
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
             Request::WorldReset { id } => {
                 let Some(h) = self.find(&id) else {
                     return Response::err(format!("unknown service '{id}'"));
@@ -465,6 +494,84 @@ impl Daemon {
                     Err(e) => Response::err(format!("task failed: {e}")),
                 }
             }
+            Request::WorldDelete { id, name } => {
+                let Some(h) = self.find(&id) else {
+                    return Response::err(format!("unknown service '{id}'"));
+                };
+                let (cfg, status) = {
+                    let s = h.shared.lock().unwrap();
+                    (s.cfg.clone(), s.status.clone())
+                };
+                if cfg.kind != vinenode_core::ServiceKind::McJava {
+                    return Response::err("世界管理只支持 Minecraft 服务");
+                }
+                if !matches!(status.as_str(), "stopped" | "crashed") {
+                    return Response::err("删除世界前请先停止服务（当前状态不是已停止）");
+                }
+                match crate::config::delete_world(&cfg, &name) {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("world delete: {name}"));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::WorldCreate { id, name, seed } => {
+                let Some(h) = self.find(&id) else {
+                    return Response::err(format!("unknown service '{id}'"));
+                };
+                let (cfg, status) = {
+                    let s = h.shared.lock().unwrap();
+                    (s.cfg.clone(), s.status.clone())
+                };
+                if cfg.kind != vinenode_core::ServiceKind::McJava {
+                    return Response::err("世界管理只支持 Minecraft 服务");
+                }
+                if !matches!(status.as_str(), "stopped" | "crashed") {
+                    return Response::err("新建世界前请先停止服务（当前状态不是已停止）");
+                }
+                match crate::config::create_world(&cfg, &name, seed.as_deref()) {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("world create: {name}"));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::ImportScan { dir } => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || builder::import_scan(&data_dir, &dir)).await {
+                    Ok(Ok(mut v)) => {
+                        // flag workdirs already managed by another service
+                        let existing: Vec<(String, String)> = self
+                            .services
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|h| {
+                                let s = h.shared.lock().unwrap();
+                                (s.cfg.id.clone(), s.cfg.workdir.clone())
+                            })
+                            .collect();
+                        let same: Vec<String> = existing
+                            .iter()
+                            .filter(|(_, w)| w.eq_ignore_ascii_case(v["dir"].as_str().unwrap_or("")))
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        v["managed_by"] = json!(same);
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
+            Request::ImportService { spec } => match builder::import_service(self, &spec) {
+                Ok(v) => {
+                    audit(&self.data_dir, v["service_id"].as_str().unwrap_or("?"), &format!("imported from {}", v["dir"].as_str().unwrap_or("")));
+                    Response::ok(v)
+                }
+                Err(e) => Response::err(e),
+            },
             Request::RemoveService { id } => match self.remove_service(&id).await {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e),
