@@ -12,6 +12,7 @@
 - **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
 - **M4 已落地**：`网络` 页 —— 玩家连接地址卡片（一键复制）、Cloudflare zone 与 DNS 记录表（可筛选）、SRV 记录与期望值比对、樱花穿透三段探测（frpc 进程 / 隧道远端节点可达 / 本地端口监听）、DDNS 公网 IP 对比与手动同步（更新或新建 A 记录，仅在点击时执行）、主域名 HTTP 可达性；下方可折叠编辑 `data\network.toml`（首次启动自动从旧 `ddns\config.json` 导入 Zone ID 与 Token，密钥只留在本机）
 - **M5 已落地**：动态增删服务（`register_service` / `remove-service`，移除只删定义、保留非空备份）、`＋ 新建服务` 向导 —— Minecraft 从零安装（原版 / Paper / Fabric / Arclight，版本清单 900+ 版本按正式版/快照筛选，加载器可用性实时查询，Java 运行时探测与 Temurin 镜像下载，EULA、`server.properties`、`service.toml` 全自动生成，安装后可直接启动）、登记已有 VineChat / FileBridge 目录、登记任意自定义进程；进度条 + 步骤 + 实时日志，任务在后台运行；`VineNode.exe` 启动时若 `vined` 未运行会自动拉起同目录的 `vined.exe daemon`
+- **0.2.2 已落地**：顶部新增「日志」总览页（跨服务聚合、按服务/关键字筛选并高亮、暂停/继续、清空、未跟随底部时出现「跳到最新」）；GUI 侧新增本机端口探测 —— 服务显示未运行但端口有监听时，服务页给出黄色提示条；点「启动」前先探测端口，被占用时弹确认框并给出排查命令（不依赖 `vined` 版本，现役旧守护下也生效）
 - **M6 部分回退（0.2.1）**：release 双 exe 已绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，但**生产自启仍由旧机制负责**：登录自启任务 `VineNode-Daemon` 已注销，三个服务的 `[autostart] enabled` 全部改为 `false`。原因是那几台服务是长期在跑的，VineNode 目前只作为本机测试控制台，避免和旧守护抢同一个端口、把在跑的服务打断
 - **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁表单、mods/plugins 开关、RCON 热备份、托管外部已启动进程（孤儿认领 `owned.json`）、插件安装器、导入已有整合包
 
@@ -32,8 +33,9 @@ crates/vinenode-daemon/        守护进程 vined（lib + bin）
 apps/vinenode/                 Tauri 2 控制台（VineNode.exe）
   src/main.rs                  单命令 vn(req) 转发到管道 + 自动拉起 vined + 托盘 + 隐藏关闭
   ui/                          React 18 + Vite + xterm.js 前端
-    src/App.tsx                左侧服务列表 + 顶部导航（服务 / 网络 / ＋ 新建服务）
+    src/App.tsx                左侧服务列表 + 顶部导航（服务 / 日志 / 网络 / ＋ 新建服务）
     src/TerminalView.tsx       内置终端
+    src/LogsView.tsx           跨服务日志总览（筛选 / 搜索 / 暂停）
     src/ConfigView.tsx         service.toml 常用项 + server.properties + 移除服务
     src/BackupView.tsx         世界备份 / 恢复
     src/CreateView.tsx         新建服务向导
@@ -51,7 +53,7 @@ data/                          （运行时生成，不进仓库）
   webview/                     VineNode.exe 的 WebView2 用户数据（便携）
 ```
 
-已部署的成品在 `C:\VineTurtleStudio\Tools\VineNode\`（`VineNode.exe`、`vined.exe`、`data\`、`retired\`），登录后由计划任务 `VineNode-Daemon` 拉起 `vined daemon`。
+已部署的成品在 `C:\VineTurtleStudio\Tools\VineNode\`（`VineNode.exe`、`vined.exe`、`data\`、`retired\`、`staged\`）。登录自启不归 VineNode 管（见上一节），现役 `vined` 是手工/测试期拉起后一直在跑的实例。
 
 数据目录默认是 `vined.exe` 同级的 `data\`，环境变量 `VINENODE_DATA` 可覆盖（测试用）。
 
@@ -70,12 +72,13 @@ cd apps\vinenode\ui; npm install; npm run build   # 改了前端要先重建 ui\
 
 `VineNode.exe` 只管界面，真正托管服务的是同目录的 `vined.exe`；两者通过命名管道通信。窗口打开时如果 `vined` 没在运行，GUI 会自动启动同目录的 `vined.exe daemon` 并重试请求。
 
-顶部导航分三块：
+顶部导航分四块：
 
 - **服务**：左侧服务列表，右侧标题区显示状态 / PID / 运行时长 / 端口 / 上次退出摘要。按钮：启动、重启、停止、强制结束、停止并挂起（停止 + 关自动重启），以及「自动重启」开关。除启动外都弹确认框，强制结束标红。三个标签页：
   - 终端：xterm.js 渲染，每 350ms 按 `seq` 增量拉取输出；底部输入行回车发往服务 stdin，↑/↓ 翻历史，命令同时写入 `logs\audit.log`。
   - 配置：上半部分是 `service.toml` 的常用项（重启策略、启动守护时自启、MC 的 Xms/Xmx），下半部分是按分组排好的 `server.properties`；有改动时底部出现保存栏。页底「从 VineNode 移除」只删除服务定义，不动工作目录和存档（服务需先停止）。
   - 备份：针对 MC 类服务，备份放在 `data\services\<id>\backups\world-<时间>.zip`；运行中可备份不可恢复。
+- **日志**：把每个服务的最近输出轮询到同一个视图里，每行前面带服务标签（按服务着色）。顶部可按服务筛选、输入关键字过滤并高亮命中、暂停/继续（暂停期间不拉取，继续后补上）、清空；往上翻看时不会强制滚到底，右下角出现「跳到最新」。最多保留 3000 行。
 - **网络**：连接信息、Cloudflare / SRV / SakuraFrp / DDNS / 站点状态、DNS 记录表、`network.toml` 编辑器。DDNS 同步、改设置都只在用户点击时执行。
 - **＋ 新建服务**：四种来源
   - Minecraft 服务器：选版本（正式版/快照/全部）→ 选加载器（原版 / Paper / Fabric / Arclight，不可用的置灰并说明）→ 选 Java（或一键下载 Temurin JRE 17/21/25，优先清华 TUNA 镜像，失败回退官方 API）→ 填端口/内存/MOTD 等 → 勾选 EULA → 开始安装。安装过程显示步骤、进度条、实时日志，完成后自动写入 `eula.txt`、`server.properties`、`service.toml` 并登记服务，可立即启动。Arclight 等 GitHub 资产在直连过慢时会自动切换到 `gh-proxy.com` / `ghproxy.net` 镜像。
@@ -83,7 +86,7 @@ cd apps\vinenode\ui; npm install; npm run build   # 改了前端要先重建 ui\
   - 自定义进程：任意程序 + 参数、可选端口/就绪日志标记/停止命令。
   - 同一时刻只允许一个安装任务；切走页面任务照常进行，再回来会继续显示进度。
 - 关窗口只隐藏到托盘（`vined` 和服务不受影响）；托盘左键显示主窗口，右键菜单「显示主窗口 / 退出控制台（服务继续运行）」。
-- `日志` 总标签页（跨服务聚合）和 PTY 终端还没做。
+- PTY 终端还没做。
 
 ## 使用
 
@@ -150,8 +153,8 @@ trigger = "logon"
 
 - 子进程用 `CREATE_NO_WINDOW` 拉起，输出走管道；日志按字节读取，UTF-8 解码失败的行回退 GBK（Arclight/NeoForge 在中文 Windows 下会输出 GBK），不会因编码问题断流。守护异常死亡时子进程是否存活取决于 Windows，孤儿认领（`owned.json`）还没做。
 - `vined shutdown` 走优雅退出：对每个服务发送 `stop_command`（MC 为 `stop`）并等待进程自行退出，超过 `stop_timeout_secs` 才强杀，全部处理完再回复并退出，因此 MC 会正常存档。
-- **现阶段别在控制台点「启动」**：线上三个服务由旧守护跑着，VineNode 看到的是「已停止」。当前部署的 `vined.exe` 还是 0.2.0，没有端口占用保护，误点会起第二个实例抢端口。等 `staged\vined-0.2.1.exe` 换上（带端口保护）之后就安全了。
-- **启动前查端口**：服务配了 `health.port` 时，若该端口已被占用，`vined` 直接拒绝启动并说明原因（`netstat -ano | findstr :端口` 查占用方）。旧守护或手工启动的实例还在跑时，不会再多起一个去抢端口。
+- **端口预检（GUI 侧，立即生效）**：`VineNode.exe` 自己探测 `127.0.0.1:<port>`（Tauri 命令 `port_busy`）。服务显示未运行、但端口有程序在监听时，服务页显示黄色提示条；点「启动」前也会先探测，被占用就弹确认框（附 `netstat -ano | findstr :端口` 排查命令），取消即不会启动。现役 `vined.exe` 还是 0.2.0、自身没有端口保护，主要靠这道确认兜底。
+- **启动前查端口（vined 内，替换后生效）**：服务配了 `health.port` 时，若该端口已被占用，`vined` 直接拒绝启动并说明原因。
 - **内存读数**：`status` 带 `mem_bytes`（工作集），服务页顶部的「常驻内存」就是它，用来判断 MC 是否逼近 `Xmx`。
 - 旧守护已恢复在岗：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 与启动目录快捷方式都在用，`retired\` 里的 XML 只是备份；VineNode 自身不登录自启（详见上一节）。旧脚本不要手工执行，会绕开守护造成端口冲突。
 - `VINENODE_PIPE` 可覆盖 IPC 管道名（默认 `\\.\pipe\vinenode`），配合 `VINENODE_DATA` 用来跑隔离的测试实例，不影响线上守护。

@@ -70,6 +70,20 @@ async fn vn(req: Request) -> Response {
     }
 }
 
+/// Probe whether something is listening on 127.0.0.1:<port>.
+/// Used by the UI to warn before starting a service whose port is already taken
+/// (e.g. by an instance started outside VineNode), and to flag stopped services
+/// whose port still has a listener.
+#[tauri::command]
+async fn port_busy(port: u16) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -91,7 +105,7 @@ fn portable_webview_profile() -> PathBuf {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![vn])
+        .invoke_handler(tauri::generate_handler![vn, port_busy])
         .setup(|app| {
             // If the daemon isn't already running, start it alongside the console.
             tauri::async_runtime::spawn(async move {

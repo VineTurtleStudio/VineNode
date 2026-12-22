@@ -32,6 +32,15 @@ export async function vn(req: Record<string, unknown>): Promise<VnResponse> {
   return await invoke<VnResponse>('vn', { req });
 }
 
+/** 本机 127.0.0.1:<port> 是否有程序在监听（GUI 侧直接探测，不经过 vined）。 */
+export async function portBusy(port: number): Promise<boolean> {
+  try {
+    return await invoke<boolean>('port_busy', { port });
+  } catch {
+    return false;
+  }
+}
+
 export const api = {
   status: () => vn({ cmd: 'status' }),
   start: (id: string) => vn({ cmd: 'start', id }),

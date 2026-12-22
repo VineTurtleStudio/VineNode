@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, fmtBytes, fmtUptime, ServiceStatus, STATUS_LABEL } from './api';
+import { api, fmtBytes, fmtUptime, portBusy, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
 import CreateView from './CreateView';
+import LogsView from './LogsView';
 import NetworkView from './NetworkView';
 
 type Tab = 'terminal' | 'config' | 'backup';
-type View = 'service' | 'create' | 'network';
+type View = 'service' | 'logs' | 'create' | 'network';
 
 type Dialog = {
   title: string;
@@ -26,6 +27,7 @@ export default function App() {
   const [view, setView] = useState<View>('service');
   const [notice, setNotice] = useState<string>('');
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [portInUse, setPortInUse] = useState<boolean>(false);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const toast = useCallback((msg: string) => {
@@ -62,6 +64,44 @@ export default function App() {
   }, [tick]);
 
   const selected = services.find((s) => s.id === selectedId) ?? null;
+  const selId = selected?.id ?? null;
+  const selPid = selected?.pid ?? null;
+  const selPort = selected?.port ?? null;
+
+  // 服务显示为未运行、但端口有程序在监听：多半是外部拉起的实例，提示用户别重复启动
+  useEffect(() => {
+    if (selId == null || selPid != null || selPort == null) {
+      setPortInUse(false);
+      return;
+    }
+    let alive = true;
+    const probe = async () => {
+      const busy = await portBusy(selPort);
+      if (alive) setPortInUse(busy);
+    };
+    void probe();
+    const t = window.setInterval(() => void probe(), 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [selId, selPid, selPort]);
+
+  const askStart = async (s: ServiceStatus) => {
+    if (s.port != null && (await portBusy(s.port))) {
+      setDialog({
+        title: `端口 ${s.port} 已被占用`,
+        body: `本机 ${s.port} 端口现在有程序在监听，但 VineNode 里「${s.name}」显示为未运行。很可能有一个不受 VineNode 管理的实例还在跑（例如旧看门狗拉起的）。再启动一个会发生端口冲突。可以先用 netstat -ano | findstr :${s.port} 看清占用进程，确认这是误报再继续。`,
+        confirmLabel: '仍然启动',
+        danger: true,
+        onConfirm: async () => {
+          await run(api.start(s.id));
+        },
+      });
+      return;
+    }
+    await run(api.start(s.id));
+  };
 
   const run = async (p: Promise<{ ok: boolean; error?: string }>) => {
     const res = await p;
@@ -109,6 +149,9 @@ export default function App() {
         <div className="topnav">
           <button className={`topnav-btn ${view === 'service' ? 'active' : ''}`} onClick={() => setView('service')}>
             服务
+          </button>
+          <button className={`topnav-btn ${view === 'logs' ? 'active' : ''}`} onClick={() => setView('logs')}>
+            日志
           </button>
           <button className={`topnav-btn ${view === 'network' ? 'active' : ''}`} onClick={() => setView('network')}>
             网络
@@ -170,6 +213,11 @@ export default function App() {
               />
             </section>
           )}
+          {view === 'logs' && (
+            <section className="page-wrap logs-wrap">
+              <LogsView services={services} />
+            </section>
+          )}
           {view === 'network' && (
             <section className="page-wrap">
               <NetworkView onNotice={toast} />
@@ -190,7 +238,7 @@ export default function App() {
                     <span className="kind-tag">{kindLabel(selected.kind)}</span>
                   </div>
                   <div className="svc-actions">
-                  <button className="btn primary" disabled={selected.status !== 'stopped' && selected.status !== 'crashed'} onClick={() => void run(api.start(selected.id))}>
+                  <button className="btn primary" disabled={selected.status !== 'stopped' && selected.status !== 'crashed'} onClick={() => void askStart(selected)}>
                     启动
                   </button>
                   <button className="btn" disabled={selected.status === 'stopped' || selected.status === 'crashed'} onClick={() => askRestart(selected)}>
@@ -205,7 +253,7 @@ export default function App() {
                   {selected.status !== 'stopped' && selected.status !== 'crashed' && (
                     <button
                       className="btn"
-                      title="挂起自动重启：先创建 WATCHDOG_OFF 的效果，next 停服后不自动拉起"
+                      title="维护模式：暂停后进程退出不会被自动拉起；恢复时打开开关再手动启动"
                       onClick={() =>
                         setDialog({
                           title: `停止并挂起 ${selected.name}？`,
@@ -233,6 +281,13 @@ export default function App() {
                   <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
                   <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
                 </div>
+                {portInUse && selected.pid == null && (
+                  <div className="warn-box port-warn">
+                    <b>端口 {selected.port} 有程序在监听，但服务未由 VineNode 运行。</b>
+                    可能有一个外部实例（旧看门狗 / 手动启动）还在跑。此时点「启动」会弹确认；想确认占用方可以执行
+                    <code>netstat -ano | findstr :{selected.port}</code> 再看任务管理器里的 PID。
+                  </div>
+                )}
                 {selected.last_exit && (
                   <div className="exit-info">
                     上次退出：<b>{exitKindLabel(selected.last_exit.kind)}</b>，退出码 {selected.last_exit.code ?? '—'}，运行 {fmtUptime(selected.last_exit.uptime_secs)}
