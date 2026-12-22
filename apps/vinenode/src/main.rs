@@ -4,9 +4,9 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use vinenode_daemon::ipc;
 use vinenode_daemon::protocol::{Request, Response};
 
@@ -440,6 +440,126 @@ fn portable_webview_profile() -> PathBuf {
     dir
 }
 
+/// 托盘菜单用到的服务摘要：(id, 名称, 状态, 类型)
+fn tray_service_list() -> Vec<(String, String, String, String)> {
+    let Ok(resp) = tauri::async_runtime::block_on(ipc::call(&Request::Status)) else {
+        return Vec::new();
+    };
+    let Some(arr) = resp.data.as_ref().and_then(|d| d.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap_or("").to_string(),
+                s["name"].as_str().unwrap_or("").to_string(),
+                s["status"].as_str().unwrap_or("").to_string(),
+                s["kind"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .filter(|(id, _, _, _)| !id.is_empty())
+        .collect()
+}
+
+fn tray_status_label(st: &str) -> &'static str {
+    match st {
+        "running" => "运行中",
+        "starting" => "启动中",
+        "stopping" => "停止中",
+        "backoff" => "等待重启",
+        "crashed" => "已熔断",
+        "external" => "外部进程",
+        _ => "已停止",
+    }
+}
+
+/// 生成托盘菜单：显示主窗口 / 每个服务的操作子菜单 / 退出。
+fn build_tray_menu(app: &AppHandle<Wry>, services: &[(String, String, String, String)]) -> tauri::Result<Menu<Wry>> {
+    let mut items: Vec<Box<dyn tauri::menu::IsMenuItem<Wry>>> = Vec::new();
+    let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    items.push(Box::new(show_i));
+    items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    if services.is_empty() {
+        items.push(Box::new(MenuItem::with_id(app, "noop", "（vined 未连接或暂无服务）", false, None::<&str>)?));
+    }
+    for (id, name, st, kind) in services {
+        let title = format!("{name} · {}", tray_status_label(st));
+        let running = matches!(st.as_str(), "running" | "starting" | "backoff");
+        let external = st == "external";
+        let start_i = MenuItem::with_id(app, format!("svc|start|{id}"), "启动", matches!(st.as_str(), "stopped" | "crashed"), None::<&str>)?;
+        let restart_i = MenuItem::with_id(app, format!("svc|restart|{id}"), "重启", running || external, None::<&str>)?;
+        let stop_i = MenuItem::with_id(app, format!("svc|stop|{id}"), "停止", running, None::<&str>)?;
+        let kill_i = MenuItem::with_id(app, format!("svc|kill|{id}"), "强制结束", st != "stopped", None::<&str>)?;
+        let backup_i = MenuItem::with_id(app, format!("svc|backup|{id}"), "立即备份世界", true, None::<&str>)?;
+        let sep = PredefinedMenuItem::separator(app)?;
+        let mut sub_items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&start_i, &restart_i, &stop_i, &kill_i];
+        if kind == "mc-java" {
+            sub_items.push(&sep);
+            sub_items.push(&backup_i);
+        }
+        let sub = Submenu::with_id_and_items(app, format!("svc|menu|{id}"), title, true, &sub_items)?;
+        items.push(Box::new(sub));
+    }
+    items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    let quit_i = MenuItem::with_id(app, "quit", "退出控制台（服务继续运行）", true, None::<&str>)?;
+    items.push(Box::new(quit_i));
+    Menu::with_items(app, &items.iter().map(|b| b.as_ref() as &dyn tauri::menu::IsMenuItem<Wry>).collect::<Vec<_>>())
+}
+
+/// 托盘菜单点击 → 对应的守护协议请求。
+fn tray_action_request(menu_id: &str) -> Option<Request> {
+    let mut parts = menu_id.split('|');
+    if parts.next()? != "svc" {
+        return None;
+    }
+    let action = parts.next()?;
+    let id = parts.next()?.to_string();
+    match action {
+        "start" => Some(Request::Start { id }),
+        "restart" => Some(Request::Restart { id }),
+        "stop" => Some(Request::Stop { id, force: false }),
+        "kill" => Some(Request::Stop { id, force: true }),
+        "backup" => Some(Request::BackupCreate { id }),
+        _ => None,
+    }
+}
+
+/// 每 5 秒看一眼服务状态，有变化就在主线程重建托盘菜单（标题带状态、按钮按状态启停）。
+fn start_tray_refresh(app: AppHandle<Wry>) {
+    std::thread::spawn(move || {
+        let mut last_sig = String::from("\u{0}");
+        loop {
+            let list = tray_service_list();
+            let sig = list
+                .iter()
+                .map(|(id, name, st, kind)| format!("{id}\u{1}{name}\u{1}{st}\u{1}{kind}"))
+                .collect::<String>();
+            if sig != last_sig {
+                last_sig = sig;
+                let list2 = list.clone();
+                let app2 = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let res = build_tray_menu(&app2, &list2).map(|menu| {
+                        if let Some(tray) = app2.tray_by_id("vinenode-tray") {
+                            let _ = tray.set_menu(Some(menu));
+                        }
+                        list2.len()
+                    });
+                    // 排查托盘菜单问题时设置 VINENODE_TRAY_DEBUG=1，会把最近一次重建结果写到临时目录
+                    if std::env::var("VINENODE_TRAY_DEBUG").is_ok() {
+                        let line = match &res {
+                            Ok(n) => format!("ok services={n}"),
+                            Err(e) => format!("err {e}"),
+                        };
+                        let _ = std::fs::write(std::env::temp_dir().join("vinenode-tray-debug.txt"), line);
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping, rcon, notify])
@@ -458,18 +578,25 @@ fn main() {
                 .data_directory(portable_webview_profile())
                 .build()?;
 
-            let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出控制台（服务继续运行）", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            let menu = build_tray_menu(&app.handle().clone(), &[])?;
             TrayIconBuilder::with_id("vinenode-tray")
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("VineNode")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => show_main(app),
-                    "quit" => app.exit(0),
-                    _ => {}
+                .on_menu_event(|app, event| {
+                    let id = event.id().as_ref().to_string();
+                    match id.as_str() {
+                        "show" => show_main(app),
+                        "quit" => app.exit(0),
+                        _ => {
+                            if let Some(req) = tray_action_request(&id) {
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = ipc::call(&req).await;
+                                });
+                            }
+                        }
+                    }
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let tauri::tray::TrayIconEvent::Click {
@@ -482,6 +609,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            start_tray_refresh(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

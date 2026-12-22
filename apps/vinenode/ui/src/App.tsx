@@ -190,6 +190,46 @@ export default function App() {
     if (!res.ok) toast(res.error ?? '操作失败');
   };
 
+  // 侧栏批量操作：只处理能正常启停的服务，外部进程 / 熔断 / 等待重启等按各自状态跳过
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const bulkStart = async () => {
+    const list = services.filter((s) => s.status === 'stopped' || s.status === 'crashed');
+    if (list.length === 0) {
+      toast('没有处于已停止 / 已熔断状态的服务');
+      return;
+    }
+    setBulkBusy(true);
+    let ok = 0;
+    const bad: string[] = [];
+    for (const s of list) {
+      const r = await api.start(s.id);
+      if (r.ok) ok++;
+      else bad.push(`${s.name}：${r.error ?? '启动失败'}`);
+    }
+    setBulkBusy(false);
+    toast(`已启动 ${ok}/${list.length} 个服务${bad.length > 0 ? `；${bad.join('；')}` : ''}`);
+    void tick();
+  };
+  const bulkStop = async () => {
+    const list = services.filter((s) => s.status === 'running' || s.status === 'starting' || s.status === 'backoff');
+    if (list.length === 0) {
+      const ext = services.filter((s) => s.status === 'external').length;
+      toast(ext > 0 ? `没有可优雅停止的服务（${ext} 个是外部进程，需要在各自菜单里强制结束）` : '没有正在运行的服务');
+      return;
+    }
+    setBulkBusy(true);
+    let ok = 0;
+    const bad: string[] = [];
+    for (const s of list) {
+      const r = await api.stop(s.id);
+      if (r.ok) ok++;
+      else bad.push(`${s.name}：${r.error ?? '停止失败'}`);
+    }
+    setBulkBusy(false);
+    toast(`已发送停止指令给 ${ok}/${list.length} 个服务，正在保存退出${bad.length > 0 ? `；${bad.join('；')}` : ''}`);
+    void tick();
+  };
+
   const askStop = (s: ServiceStatus) =>
     setDialog({
       title: `停止 ${s.name}？`,
@@ -280,6 +320,26 @@ export default function App() {
             服务
             <span className="count">{services.length}</span>
           </div>
+          {services.length > 0 && (
+            <div className="side-bulk">
+              <button
+                className="btn small"
+                disabled={bulkBusy || !services.some((s) => s.status === 'stopped' || s.status === 'crashed')}
+                title="依次启动所有处于已停止 / 已熔断状态的服务"
+                onClick={() => void bulkStart()}
+              >
+                全部启动
+              </button>
+              <button
+                className="btn small"
+                disabled={bulkBusy || !services.some((s) => s.status === 'running' || s.status === 'starting' || s.status === 'backoff')}
+                title="依次向运行中的服务发送停止指令（外部进程不在此列）"
+                onClick={() => void bulkStop()}
+              >
+                全部停止
+              </button>
+            </div>
+          )}
           {services.length === 0 && <div className="empty">还没有服务。点顶部的「＋ 新建服务」从零安装一个，或把现成的服务端目录登记进来。</div>}
           {services.map((s) => (
             <button
