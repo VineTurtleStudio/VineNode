@@ -353,7 +353,7 @@ impl Daemon {
             Request::BackupCreate { id } => match self.cfg_of(&id) {
                 Some(cfg) => {
                     let data_dir = self.data_dir.clone();
-                    match tokio::task::spawn_blocking(move || crate::config::create_backup(&data_dir, &cfg)).await {
+                    match tokio::task::spawn_blocking(move || crate::config::create_backup_hot(&data_dir, &cfg)).await {
                         Ok(Ok(v)) => Response::ok(v),
                         Ok(Err(e)) => Response::err(e),
                         Err(e) => Response::err(format!("backup task failed: {e}")),

@@ -300,6 +300,28 @@ async fn pump<R: AsyncRead + Unpin>(mut r: R, stream: u8, tx: mpsc::Sender<OutLi
     }
 }
 
+/// 日志文件超过上限就轮转成 .1 / .2（最多留 LOG_KEEP 份），避免长年累月把磁盘写满。
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_KEEP: usize = 2;
+
+fn append_log_rotating(path: &Path, line: &str) {
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.len() >= LOG_MAX_BYTES {
+            for i in (1..LOG_KEEP).rev() {
+                let from = path.with_extension(format!("log.{i}"));
+                let to = path.with_extension(format!("log.{}", i + 1));
+                if from.exists() {
+                    let _ = std::fs::rename(&from, &to);
+                }
+            }
+            let _ = std::fs::rename(path, path.with_extension("log.1"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 fn push_line(shared: &Shared, stream: u8, text: &str, detect_startup: bool) {
     let mut s = shared.lock().unwrap();
     let line = if stream == 2 { format!("[stderr] {text}") } else { text.to_string() };
@@ -310,9 +332,7 @@ fn push_line(shared: &Shared, stream: u8, text: &str, detect_startup: bool) {
     let seq = s.seq;
     s.ring.push_back(LogLine { seq, text: line });
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.log_path) {
-        let _ = writeln!(f, "[{stamp}] {text}");
-    }
+    append_log_rotating(&s.log_path, &format!("[{stamp}] {text}"));
     // startup detection
     if detect_startup && s.status == "starting" {
         if let Some(pat) = s.cfg.health.startup_pattern.clone() {
@@ -327,18 +347,14 @@ fn log_daemon(data_dir: &Path, msg: &str) {
     let dir = data_dir.join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("vined.log")) {
-        let _ = writeln!(f, "[{stamp}] {msg}");
-    }
+    append_log_rotating(&dir.join("vined.log"), &format!("[{stamp}] {msg}"));
 }
 
 pub fn audit(data_dir: &Path, service: &str, line: &str) {
     let dir = data_dir.join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("audit.log")) {
-        let _ = writeln!(f, "[{stamp}] {service}: {line}");
-    }
+    append_log_rotating(&dir.join("audit.log"), &format!("[{stamp}] {service}: {line}"));
 }
 
 /// 按日志尾部猜一条最可能的原因和处理建议，给界面直接显示。
@@ -529,6 +545,17 @@ async fn port_open(port: u16) -> bool {
     )
 }
 
+/// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
+fn countdown_marks(total: u64) -> Vec<u64> {
+    let mut v = vec![total];
+    for m in [300u64, 180, 120, 60, 30, 15, 10, 5, 4, 3, 2, 1] {
+        if m < total {
+            v.push(m);
+        }
+    }
+    v
+}
+
 async fn run_service(
     _initial_cfg: ServiceConfig,
     mut rx: mpsc::Receiver<Ctrl>,
@@ -551,6 +578,11 @@ async fn run_service(
     // 定时备份：记录上次生效的设置签名，变化时重新计算下次备份时间
     let mut sched_sig: Option<(bool, u64, usize)> = None;
     let mut next_backup: Option<Instant> = None;
+    // 卡死检测：最近一次端口探测时间、端口开始连不上的时间
+    let mut last_probe: Option<Instant> = None;
+    let mut dead_since: Option<Instant> = None;
+    // 带公告的定时重启：(重启时刻, 还没播报的倒计时秒数)
+    let mut planned_restart: Option<(Instant, Vec<u64>)> = None;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
@@ -601,6 +633,8 @@ async fn run_service(
                             stopping = false;
                             pending_restart = false;
                             stop_deadline = None;
+                            planned_restart = None;
+                            dead_since = None;
                             { let mut s = shared.lock().unwrap(); s.failures = 0; s.last_exit = None; }
                             match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared, &data_dir).await {
                                 Ok(pid) => {
@@ -622,6 +656,8 @@ async fn run_service(
                         }
                     }
                     Some(Ctrl::Stop { force, reply }) => {
+                        planned_restart = None;
+                        dead_since = None;
                         if let Some(c) = child.as_mut() {
                             if force {
                                 let _ = c.kill().await;
@@ -656,6 +692,8 @@ async fn run_service(
                     }
                     Some(Ctrl::Restart(reply)) => {
                         restart_at = None;
+                        planned_restart = None;
+                        dead_since = None;
                         if child.is_some() {
                             pending_restart = true;
                             stopping = true;
@@ -765,6 +803,7 @@ async fn run_service(
                         }
                     }
                     Some(Ctrl::Shutdown(reply)) => {
+                        planned_restart = None;
                         restart_at = None;
                         pending_restart = false;
                         if let Some(c) = child.as_mut() {
@@ -967,18 +1006,25 @@ async fn run_service(
                                 }
                             }
                             "restart" => {
-                                if child.is_some() && restart_at.is_none() {
-                                    pending_restart = true;
-                                    stopping = true;
-                                    stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
-                                    if let Some(stop_line) = cfg.stop_line() {
-                                        shared.lock().unwrap().status = "stopping".into();
-                                        let _ = write_stdin(&mut stdin, &stop_line).await;
-                                    } else if let Some(c) = child.as_mut() {
-                                        let _ = c.kill().await;
+                                if child.is_some() && restart_at.is_none() && planned_restart.is_none() && !stopping {
+                                    if t.announce_secs > 0 {
+                                        let marks = countdown_marks(t.announce_secs);
+                                        planned_restart = Some((now_inst + Duration::from_secs(t.announce_secs), marks));
+                                        push_line(&shared, 3, &format!("--- 定时任务 {}：将在 {} 秒后重启服务，已开始在游戏内倒计时公告 ---", t.time, t.announce_secs), false);
+                                        audit(&data_dir, &cfg.id, &format!("daily task restart {} scheduled in {}s (announce)", t.time, t.announce_secs));
+                                    } else {
+                                        pending_restart = true;
+                                        stopping = true;
+                                        stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
+                                        if let Some(stop_line) = cfg.stop_line() {
+                                            shared.lock().unwrap().status = "stopping".into();
+                                            let _ = write_stdin(&mut stdin, &stop_line).await;
+                                        } else if let Some(c) = child.as_mut() {
+                                            let _ = c.kill().await;
+                                        }
+                                        push_line(&shared, 3, &format!("--- 定时任务 {}：定时重启服务 ---", t.time), false);
+                                        audit(&data_dir, &cfg.id, &format!("daily task restart {} fired", t.time));
                                     }
-                                    push_line(&shared, 3, &format!("--- 定时任务 {}：定时重启服务 ---", t.time), false);
-                                    audit(&data_dir, &cfg.id, &format!("daily task restart {} fired", t.time));
                                 } else {
                                     push_line(&shared, 3, &format!("--- 定时任务 {}：服务当前未运行，跳过重启 ---", t.time), false);
                                 }
@@ -992,7 +1038,7 @@ async fn run_service(
                     if now_inst >= nb {
                         let d = data_dir.clone();
                         let c = cfg.clone();
-                        let res = tokio::task::spawn_blocking(move || config_mod::create_backup(&d, &c))
+                        let res = tokio::task::spawn_blocking(move || config_mod::create_backup_hot(&d, &c))
                             .await
                             .unwrap_or_else(|e| Err(format!("task failed: {e}")));
                         match res {
@@ -1002,8 +1048,16 @@ async fn run_service(
                                 config_mod::touch_last_run(&data_dir, &cfg.id, &stamp);
                                 shared.lock().unwrap().backup.last_run_at = Some(stamp);
                                 let extra = if removed.is_empty() { String::new() } else { format!("，清理旧备份 {}", removed.len()) };
-                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节{}）---", v["file"], v["bytes"], extra), false);
-                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {}", v["file"]));
+                                let flush = if v["hot"].as_bool() == Some(true) {
+                                    "，已 RCON 刷盘".to_string()
+                                } else if let Some(n) = v["note"].as_str() {
+                                    format!("，{n}")
+                                } else {
+                                    String::new()
+                                };
+                                let worlds = v["worlds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default();
+                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节，含 {worlds}{flush}{extra}）---", v["file"], v["bytes"]), false);
+                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {} worlds={worlds} hot={}", v["file"], v["hot"]));
                             }
                             Err(e) => {
                                 push_line(&shared, 3, &format!("--- 定时备份失败：{e} ---"), false);
@@ -1011,6 +1065,83 @@ async fn run_service(
                             }
                         }
                         next_backup = Some(Instant::now() + Duration::from_secs(sched.interval_hours.max(1) * 3600));
+                    }
+                }
+                // 带公告的定时重启：到点发公告，倒计时结束执行重启
+                if let Some((at, marks)) = planned_restart.as_mut() {
+                    let remaining = at.saturating_duration_since(now_inst).as_secs();
+                    let mut due_marks: Vec<u64> = Vec::new();
+                    marks.retain(|m| {
+                        if remaining <= *m {
+                            due_marks.push(*m);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if child.is_none() {
+                        planned_restart = None;
+                        push_line(&shared, 3, "--- 服务已停止，取消待执行的定时重启 ---", false);
+                    } else {
+                        for m in due_marks {
+                            let msg = if m >= 60 && m % 60 == 0 {
+                                format!("服务器将在 {} 分钟后重启（定时维护）", m / 60)
+                            } else {
+                                format!("服务器将在 {m} 秒后重启（定时维护）")
+                            };
+                            if stdin.is_some() {
+                                let _ = write_stdin(&mut stdin, &format!("say {msg}")).await;
+                                push_line(&shared, 3, &format!("> say {msg}"), false);
+                            }
+                        }
+                        if now_inst >= *at {
+                            planned_restart = None;
+                            pending_restart = true;
+                            stopping = true;
+                            stop_deadline = Some(now_inst + Duration::from_secs(cfg.control.stop_timeout_secs));
+                            if let Some(stop_line) = cfg.stop_line() {
+                                shared.lock().unwrap().status = "stopping".into();
+                                let _ = write_stdin(&mut stdin, &stop_line).await;
+                            } else if let Some(c) = child.as_mut() {
+                                let _ = c.kill().await;
+                            }
+                            push_line(&shared, 3, "--- 定时重启：倒计时结束，开始重启服务 ---", false);
+                            audit(&data_dir, &cfg.id, "scheduled restart: countdown finished");
+                        }
+                    }
+                }
+                // 卡死检测：运行中端口连续 hang_secs 秒不可达 → 结束进程，由退出分支按重启策略接手
+                if let Some(port) = cfg.health.port {
+                    let status = { shared.lock().unwrap().status.clone() };
+                    let active = cfg.health.hang_secs > 0
+                        && status == "running"
+                        && start_deadline.is_none()
+                        && !stopping
+                        && restart_at.is_none()
+                        && child.is_some();
+                    if active {
+                        let probe_due = last_probe.map(|t| now_inst.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true);
+                        if probe_due {
+                            last_probe = Some(now_inst);
+                            if port_open(port).await {
+                                dead_since = None;
+                            } else {
+                                let since = *dead_since.get_or_insert(now_inst);
+                                let dead_for = now_inst.duration_since(since).as_secs();
+                                if dead_for >= cfg.health.hang_secs {
+                                    dead_since = None;
+                                    push_line(&shared, 3, &format!("--- 服务疑似卡死：端口 {port} 已连续 {dead_for} 秒无法连接，结束进程并按重启策略处理 ---"), false);
+                                    log_daemon(&data_dir, &format!("{}: unresponsive on port {port} for {dead_for}s, treating as hung", cfg.id));
+                                    audit(&data_dir, &cfg.id, &format!("hang detected: port {port} unreachable {dead_for}s, terminating"));
+                                    if let Some(c) = child.as_mut() {
+                                        let _ = c.kill().await;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        last_probe = None;
+                        dead_since = None;
                     }
                 }
                 if let Some(sd) = stop_deadline {

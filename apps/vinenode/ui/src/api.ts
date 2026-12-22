@@ -394,8 +394,18 @@ export type DailyTask = {
   kind: 'restart' | 'backup' | 'command';
   time: string;
   command: string;
+  announce_secs?: number;
   enabled: boolean;
   last_fired?: string | null;
+};
+export type BackupResult = {
+  file?: string;
+  bytes?: number;
+  files?: number;
+  worlds?: string[];
+  configs?: string[];
+  hot?: boolean;
+  note?: string;
 };
 export type WorldItem = { name: string; is_main: boolean; bytes: number; modified: string | null };
 export type WorldsData = { workdir: string; main: string; items: WorldItem[] };

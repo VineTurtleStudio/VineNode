@@ -138,3 +138,29 @@ pub fn listener_pid(port: u16) -> Option<u32> {
 pub fn listener_pid(_port: u16) -> Option<u32> {
     None
 }
+
+/// 指定路径所在磁盘的剩余可用字节数（不存在时向上找最近的已存在目录）。
+#[cfg(windows)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok != 0 {
+        Some(avail)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}

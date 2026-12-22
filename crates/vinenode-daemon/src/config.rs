@@ -257,30 +257,57 @@ pub fn list_backups(data_dir: &Path, id: &str) -> Value {
     json!({ "dir": dir.display().to_string(), "items": items })
 }
 
-fn world_dir(cfg: &ServiceConfig) -> PathBuf {
-    let name = PropertiesFile::read(&props_path(cfg))
+fn level_name(cfg: &ServiceConfig) -> String {
+    PropertiesFile::read(&props_path(cfg))
         .ok()
         .and_then(|f| f.get("level-name"))
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "world".into());
-    Path::new(&cfg.workdir).join(name.trim())
+        .unwrap_or_else(|| "world".into())
+        .trim()
+        .to_string()
 }
 
-fn add_tree(zip: &mut zip::ZipWriter<std::fs::File>, root: &Path, dir: &Path, files: &mut u64) -> Result<(), String> {
+fn world_dir(cfg: &ServiceConfig) -> PathBuf {
+    Path::new(&cfg.workdir).join(level_name(cfg))
+}
+
+/// 主世界 + 下界 + 末地，存在才收。Paper/Spigot 会把下界和末地拆成独立的 `<level>_nether` / `<level>_the_end`。
+fn world_dirs(cfg: &ServiceConfig) -> Vec<(String, PathBuf)> {
+    let base = Path::new(&cfg.workdir);
+    let level = level_name(cfg);
+    let mut out = Vec::new();
+    for name in [level.clone(), format!("{level}_nether"), format!("{level}_the_end")] {
+        let p = base.join(&name);
+        if p.is_dir() {
+            out.push((name, p));
+        }
+    }
+    out
+}
+
+/// 跟着世界一起备份的小文件（重启/回档后玩家权限、白名单不会丢）。
+const BACKUP_CONFIG_FILES: &[&str] = &["server.properties", "whitelist.json", "ops.json", "banned-players.json", "banned-ips.json"];
+const BACKUP_FORMAT: u32 = 2;
+const BACKUP_META: &str = "_vine/meta.json";
+/// 备份前要求磁盘至少留这么多空闲，太少就直接放弃，避免写爆磁盘
+const MIN_FREE_BYTES: u64 = 200 * 1024 * 1024;
+
+fn add_tree(zip: &mut zip::ZipWriter<std::fs::File>, root: &Path, dir: &Path, prefix: &str, files: &mut u64) -> Result<(), String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("读取 {} 失败: {e}", dir.display()))?;
     for entry in rd.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if p.is_dir() {
-            add_tree(zip, root, &p, files).ok();
+            add_tree(zip, root, &p, prefix, files).ok();
         } else {
             // session.lock is held by a running server; harmless to skip
             if name == "session.lock" {
                 continue;
             }
             let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            let entry_name = format!("{prefix}/{rel}");
             let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            zip.start_file(rel, opts).map_err(|e| format!("压缩 {name} 失败: {e}"))?;
+            zip.start_file(entry_name, opts).map_err(|e| format!("压缩 {name} 失败: {e}"))?;
             let mut f = std::fs::File::open(&p).map_err(|e| format!("打开 {name} 失败: {e}"))?;
             std::io::copy(&mut f, zip).map_err(|e| format!("写入 {name} 失败: {e}"))?;
             *files += 1;
@@ -289,23 +316,99 @@ fn add_tree(zip: &mut zip::ZipWriter<std::fs::File>, root: &Path, dir: &Path, fi
     Ok(())
 }
 
+fn add_file(zip: &mut zip::ZipWriter<std::fs::File>, src: &Path, entry_name: &str) -> Result<(), String> {
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(entry_name.to_string(), opts).map_err(|e| format!("压缩失败: {e}"))?;
+    let mut f = std::fs::File::open(src).map_err(|e| format!("打开 {} 失败: {e}", src.display()))?;
+    std::io::copy(&mut f, zip).map_err(|e| format!("写入失败: {e}"))?;
+    Ok(())
+}
+
+/// 打包世界（主世界 + 下界 + 末地）和关键配置。不停服也可以跑；调用方负责（可选）先用 RCON 刷盘。
 pub fn create_backup(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, String> {
-    let world = world_dir(cfg);
-    if !world.is_dir() {
-        return Err(format!("世界目录不存在：{}", world.display()));
+    let worlds = world_dirs(cfg);
+    if worlds.is_empty() {
+        return Err(format!("世界目录不存在：{}", world_dir(cfg).display()));
     }
     let dir = backup_dir(data_dir, &cfg.id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Some(free) = crate::metrics::free_bytes(&dir) {
+        if free < MIN_FREE_BYTES {
+            return Err(format!(
+                "磁盘剩余空间不足（{} MB，至少需要 {} MB），已取消备份",
+                free / 1024 / 1024,
+                MIN_FREE_BYTES / 1024 / 1024
+            ));
+        }
+    }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let file_name = format!("world-{stamp}.zip");
     let path = dir.join(&file_name);
-    let out = std::fs::File::create(&path).map_err(|e| format!("创建 {} 失败: {e}", path.display()))?;
-    let mut zip = zip::ZipWriter::new(out);
-    let mut files = 0u64;
-    add_tree(&mut zip, &world, &world, &mut files)?;
-    zip.finish().map_err(|e| format!("完成压缩失败: {e}"))?;
+    let workdir = Path::new(&cfg.workdir);
+    let configs: Vec<&str> = BACKUP_CONFIG_FILES.iter().copied().filter(|n| workdir.join(n).is_file()).collect();
+    let meta = json!({
+        "format": BACKUP_FORMAT,
+        "level": level_name(cfg),
+        "worlds": worlds.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "configs": configs,
+        "created_at": chrono::Local::now().to_rfc3339(),
+    });
+    let result = (|| -> Result<u64, String> {
+        let out = std::fs::File::create(&path).map_err(|e| format!("创建 {} 失败: {e}", path.display()))?;
+        let mut zip = zip::ZipWriter::new(out);
+        let mut files = 0u64;
+        for (name, p) in &worlds {
+            add_tree(&mut zip, p, p, name, &mut files)?;
+        }
+        for name in &configs {
+            add_file(&mut zip, &workdir.join(name), &format!("_vine/configs/{name}"))?;
+            files += 1;
+        }
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(BACKUP_META, opts).map_err(|e| format!("写入清单失败: {e}"))?;
+        zip.write_all(meta.to_string().as_bytes()).map_err(|e| format!("写入清单失败: {e}"))?;
+        zip.finish().map_err(|e| format!("完成压缩失败: {e}"))?;
+        Ok(files)
+    })();
+    let files = match result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    };
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    Ok(json!({ "file": file_name, "bytes": bytes, "files": files }))
+    Ok(json!({
+        "file": file_name,
+        "bytes": bytes,
+        "files": files,
+        "worlds": worlds.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "configs": configs,
+    }))
+}
+
+fn extract_zip(src: &Path, dest: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(src).map_err(|e| e.to_string())?).map_err(|e| format!("打开备份失败: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("读取备份失败: {e}"))?;
+        let name = entry.enclosed_name().map(|p| p.to_path_buf()).ok_or("备份内含有非法路径")?;
+        let out_path = dest.join(&name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let _ = out.flush();
+        }
+    }
+    Ok(())
+}
+
+fn safe_name(n: &str) -> bool {
+    !n.is_empty() && !n.contains('/') && !n.contains('\\') && !n.contains("..") && n != "." && n != ".."
 }
 
 pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Result<Value, String> {
@@ -321,22 +424,91 @@ pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Resul
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let tmp = workdir.join(format!(".vn-restore-{stamp}"));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(&src).map_err(|e| e.to_string())?).map_err(|e| format!("打开备份失败: {e}"))?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("读取备份失败: {e}"))?;
-        let name = entry.enclosed_name().map(|p| p.to_path_buf()).ok_or("备份内含有非法路径")?;
-        let dest = tmp.join(&name);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-            let _ = out.flush();
-        }
+    if let Err(e) = extract_zip(&src, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
     }
+
+    // 新版备份（带 _vine/meta.json）：整套世界 + 关键配置一起还原
+    let meta_path = tmp.join("_vine").join("meta.json");
+    if meta_path.is_file() {
+        let meta: Value = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .ok_or("备份清单损坏")?;
+        let names: Vec<String> = meta["worlds"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<String>>())
+            .unwrap_or_default();
+        let worlds: Vec<String> = names.into_iter().filter(|n| safe_name(n) && tmp.join(n).is_dir()).collect();
+        if worlds.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err("备份里没有可还原的世界目录".into());
+        }
+        let configs: Vec<String> = meta["configs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<String>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| BACKUP_CONFIG_FILES.contains(&n.as_str()) && tmp.join("_vine").join("configs").join(n).is_file())
+            .collect();
+
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new(); // (原位置, 改名后的旧位置)
+        // 1) 现有目录/配置改名为 *.before-restore-<stamp>
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for name in worlds.iter().chain(configs.iter()) {
+            let live = workdir.join(name);
+            if live.exists() {
+                let old = workdir.join(format!("{name}.before-restore-{stamp}"));
+                if let Err(e) = std::fs::rename(&live, &old) {
+                    for (a, b) in backups.iter().rev() {
+                        let _ = std::fs::rename(b, a);
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Err(format!("移走现有 {name} 失败: {e}"));
+                }
+                backups.push((live.clone(), old.clone()));
+                moved.push((live, old));
+            }
+        }
+        // 2) 新内容就位（世界目录搬过去，配置复制过去）
+        for name in &worlds {
+            let from = tmp.join(name);
+            let to = workdir.join(name);
+            if let Err(e) = std::fs::rename(&from, &to) {
+                // 回滚已就位的
+                for n2 in &worlds {
+                    let _ = std::fs::remove_dir_all(workdir.join(n2));
+                }
+                for (a, b) in backups.iter().rev() {
+                    let _ = std::fs::rename(b, a);
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!("替换世界目录 {name} 失败: {e}"));
+            }
+        }
+        for name in &configs {
+            let from = tmp.join("_vine").join("configs").join(name);
+            let to = workdir.join(name);
+            if let Err(e) = std::fs::copy(&from, &to) {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!("还原配置 {name} 失败: {e}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let main = world_dir(cfg);
+        let previous: Vec<String> = moved.iter().map(|(_, b)| b.display().to_string()).collect();
+        return Ok(json!({
+            "restored": file,
+            "world": main.display().to_string(),
+            "worlds": worlds,
+            "configs": configs,
+            "previous_world": previous.first(),
+            "previous": previous,
+        }));
+    }
+
+    // 旧版备份（只有主世界，zip 根就是世界内容）：按原逻辑还原
     let world = world_dir(cfg);
     let mut moved_to = None;
     if world.exists() {
@@ -348,7 +520,6 @@ pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Resul
         moved_to = Some(old);
     }
     if let Err(e) = std::fs::rename(&tmp, &world) {
-        // try to put the old world back
         if let Some(old) = &moved_to {
             let _ = std::fs::rename(old, &world);
         }
@@ -357,10 +528,60 @@ pub fn restore_backup(data_dir: &Path, cfg: &ServiceConfig, file: &str) -> Resul
     Ok(json!({
         "restored": file,
         "world": world.display().to_string(),
-        "previous_world": moved_to.map(|p| p.display().to_string())
+        "worlds": [world.file_name().and_then(|n| n.to_str()).unwrap_or("world")],
+        "configs": [],
+        "previous_world": moved_to.as_ref().map(|p| p.display().to_string()),
+        "previous": moved_to.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     }))
 }
+fn rcon_settings(cfg: &ServiceConfig) -> Option<(u16, String)> {
+    let f = PropertiesFile::read(&props_path(cfg)).ok()?;
+    if f.get("enable-rcon").as_deref().map(|s| s.trim()) != Some("true") {
+        return None;
+    }
+    let pw = f.get("rcon.password")?.trim().to_string();
+    if pw.is_empty() {
+        return None;
+    }
+    let port = f.get("rcon.port").and_then(|s| s.trim().parse::<u16>().ok()).unwrap_or(25575);
+    Some((port, pw))
+}
 
+/// 热备份：先用 RCON 暂停自动保存并 `save-all flush` 把世界刷到磁盘，再打包，最后 `save-on`。
+/// 没开 RCON 或 RCON 连不上时退回普通打包，结果里用 `hot` / `note` 说明，不让备份失败。
+pub fn create_backup_hot(data_dir: &Path, cfg: &ServiceConfig) -> Result<Value, String> {
+    let rcon = rcon_settings(cfg);
+    let mut save_off = false;
+    let mut note = String::new();
+    if let Some((port, pw)) = &rcon {
+        match crate::rcon::exec(*port, pw, "save-off") {
+            Ok(_) => {
+                save_off = true;
+                match crate::rcon::exec(*port, pw, "save-all flush") {
+                    Ok(_) => std::thread::sleep(std::time::Duration::from_millis(900)),
+                    Err(e) => note = format!("RCON 刷盘失败：{e}"),
+                }
+            }
+            Err(e) => note = format!("RCON 不可用：{e}"),
+        }
+    }
+    let res = create_backup(data_dir, cfg);
+    if save_off {
+        if let Some((port, pw)) = &rcon {
+            let _ = crate::rcon::exec(*port, pw, "save-on");
+        }
+    }
+    match res {
+        Ok(mut v) => {
+            v["hot"] = json!(save_off && note.is_empty());
+            if !note.is_empty() {
+                v["note"] = json!(note);
+            }
+            Ok(v)
+        }
+        Err(e) => Err(e),
+    }
+}
 pub fn delete_backup(data_dir: &Path, id: &str, file: &str) -> Result<Value, String> {
     if file.contains('/') || file.contains('\\') || file.contains("..") || !file.ends_with(".zip") {
         return Err("备份文件名不合法".into());

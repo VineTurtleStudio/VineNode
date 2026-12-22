@@ -8,5 +8,6 @@ pub mod metrics;
 pub mod owned;
 pub mod players;
 pub mod protocol;
+pub mod rcon;
 pub mod supervisor;
 pub mod tasks;

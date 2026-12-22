@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupSchedule, BackupsData, DailyTask, fmtBytes, getRconConfig, RconConfig, rconCall, ServiceStatus, WorldsData } from './api';
+import { api, BackupResult, BackupSchedule, BackupsData, DailyTask, fmtBytes, getRconConfig, RconConfig, ServiceStatus, WorldsData } from './api';
 
 const TASK_KINDS: { id: DailyTask['kind']; label: string; hint: string }[] = [
-  { id: 'restart', label: '重启服务', hint: '优雅停止后立即重新启动（连接中的玩家会重连）' },
-  { id: 'backup', label: '备份世界', hint: '按当前保留份数打包并清理旧备份' },
+  { id: 'restart', label: '重启服务', hint: '优雅停止后重新启动（连接中的玩家会重连）；可提前在游戏内倒计时公告' },
+  { id: 'backup', label: '备份世界', hint: '打包主世界+下界+末地+关键配置，并清理超出保留份数的旧备份' },
   { id: 'command', label: '执行命令', hint: '向服务控制台发送一条命令，例如 say 服务器将在 5 分钟后重启' },
 ];
 
@@ -55,7 +55,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     const used = new Set(taskDraft.map((t) => t.id));
     let n = 1;
     while (used.has(`t${n}`)) n++;
-    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', enabled: true, last_fired: null }]);
+    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', announce_secs: 60, enabled: true, last_fired: null }]);
   };
 
   const patchTask = (i: number, patch: Partial<DailyTask>) => {
@@ -147,33 +147,21 @@ export default function BackupView({ service, onNotice, ask }: Props) {
 
   const create = async () => {
     setBusy(true);
-    let rconUsed: RconConfig | null = null;
-    let rconWarn = '';
-    // 运行中且开了 RCON：先 save-off + save-all flush 让世界彻底写盘，再打包，最后恢复自动保存
-    if (hotReady && rconCfg) {
-      const off = await rconCall(rconCfg.port, rconCfg.password, 'save-off');
-      if (off.ok) {
-        await rconCall(rconCfg.port, rconCfg.password, 'save-all flush');
-        await new Promise((r) => window.setTimeout(r, 900));
-        rconUsed = rconCfg;
-      } else {
-        rconWarn = off.error ?? '';
-      }
-    }
+    // 守护侧会自己判断：服务运行中且 server.properties 开了 RCON 时先 save-off → save-all flush → 打包 → save-on
     const res = await api.createBackup(service.id);
-    if (rconUsed) {
-      await rconCall(rconUsed.port, rconUsed.password, 'save-on');
-    }
     setBusy(false);
     if (!res.ok) {
       onNotice(res.error ?? '备份失败');
       return;
     }
-    onNotice(
-      rconUsed
-        ? `已完成热备份 ${res.data.file}（${fmtBytes(res.data.bytes)}，已先 save-off / save-all flush，完成后已恢复自动保存）`
-        : `已创建 ${res.data.file}（${fmtBytes(res.data.bytes)}，${res.data.files} 个文件）${rconWarn ? `；RCON 不可用（${rconWarn}），按普通方式直接压缩` : ''}`,
-    );
+    const r = (res.data ?? {}) as BackupResult;
+    const worlds = (r.worlds ?? []).join(' + ');
+    const cfgCount = (r.configs ?? []).length;
+    const parts: string[] = [`完成${r.hot ? '热备份' : '备份'} ${r.file}`, fmtBytes(r.bytes ?? 0)];
+    if (worlds) parts.push(`含 ${worlds}${cfgCount > 0 ? ` + ${cfgCount} 个配置文件` : ''}`);
+    if (r.hot) parts.push('已 RCON 刷盘');
+    else if (r.note) parts.push(r.note);
+    onNotice(parts.join('；'));
     await load();
   };
 
@@ -238,7 +226,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const askRestore = (file: string) =>
     ask({
       title: `从 ${file} 恢复世界？`,
-      body: '当前世界目录会被改名为 world.before-restore-<时间> 留底，然后解压备份替换。恢复完成后需要重新启动服务。',
+      body: '备份里的世界（主世界 / 下界 / 末地）和关键配置会整套还原：现有的世界目录与 server.properties、白名单、OP 等会先改名为 *.before-restore-<时间> 留底，再解压替换。恢复完成后需要重新启动服务。',
       confirmLabel: '恢复',
       danger: true,
       onConfirm: async () => {
@@ -247,7 +235,10 @@ export default function BackupView({ service, onNotice, ask }: Props) {
           onNotice(res.error ?? '恢复失败');
           return;
         }
-        onNotice(`已恢复 ${file}；原世界留在 ${res.data.previous_world ?? '（无）'}`);
+        const prev = ((res.data.previous as string[] | undefined) ?? (res.data.previous_world ? [res.data.previous_world as string] : []));
+        const ws = ((res.data.worlds as string[] | undefined) ?? []).join(' / ');
+        const cs = (res.data.configs as string[] | undefined) ?? [];
+        onNotice(`已从 ${file} 恢复${ws ? `：${ws}` : ''}${cs.length > 0 ? `，并还原 ${cs.length} 个配置` : ''}${prev.length > 0 ? `；旧文件留底在 ${prev.length} 个 *.before-restore-* 中` : ''}`);
         await load();
       },
     });
@@ -279,8 +270,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
         {sched && schedDraft && (
           <>
             <p className="hint">
-              守护会按间隔自动打包世界目录，并按保留份数清理旧备份；备份期间服务照常运行（跳过 session.lock），无需人工干预。
-              上次自动/手动备份记录：<b>{fmtTime(sched.last_run_at)}</b>
+              守护会按间隔自动打包世界（主世界 + 下界 + 末地 + server.properties / 白名单 / OP 等关键配置），并按保留份数清理旧备份；
+              服务运行中且开启了 RCON 时，会先 save-off → save-all flush 再打包 → save-on，保证存档一致。上次自动/手动备份记录：<b>{fmtTime(sched.last_run_at)}</b>
             </p>
             <div className="form-grid">
               <div className="field">
@@ -384,6 +375,24 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                       value={t.command}
                       onChange={(e) => patchTask(i, { command: e.target.value })}
                     />
+                  ) : t.kind === 'restart' ? (
+                    <span className="task-desc hint task-announce-wrap">
+                      <span className="task-desc">{kind?.hint}</span>
+                      <label className="task-announce" title="重启前多少秒开始在游戏内广播倒计时，0 = 不公告">
+                        提前
+                        <input
+                          className="txt"
+                          type="text"
+                          inputMode="numeric"
+                          value={t.announce_secs ?? 0}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value.replace(/[^0-9]/g, ''), 10);
+                            patchTask(i, { announce_secs: Number.isFinite(n) ? Math.min(600, n) : 0 });
+                          }}
+                        />
+                        秒公告
+                      </label>
+                    </span>
                   ) : (
                     <span className="task-desc hint">{kind?.hint}</span>
                   )}
@@ -415,15 +424,16 @@ export default function BackupView({ service, onNotice, ask }: Props) {
           {data && <span className="hint path">{data.dir}</span>}
         </h3>
         <p className="hint">
-          备份会打包服务端的世界目录（路径取自 server.properties 的 level-name，跳过 session.lock）。服务运行中也能备份；恢复必须先停止服务。
+          备份会打包主世界（level-name）、Paper 的下界 / 末地维度（{'{level}'}_nether、{'{level}'}_the_end）以及 server.properties、whitelist.json、ops.json、banned-players.json、banned-ips.json（跳过 session.lock）。
+          服务运行中也能备份，开启 RCON 时由守护自动刷盘；恢复必须先停止服务，会整套还原。备份前会检查磁盘剩余空间，少于 200 MB 时放弃本次备份。
         </p>
         {error && <div className="warn-box">{error}</div>}
         <div className="card-foot">
           <span className="hint">
             {hotReady
-              ? '服务运行中且已启用 RCON：点击会先 save-off、save-all flush，再打包，完成后自动恢复保存'
+              ? '服务运行中且已启用 RCON：守护会自动 save-off → save-all flush，再打包，完成后自动恢复保存'
               : service.status === 'running'
-                ? '服务运行中：直接打包目录（跳过 session.lock）；启用 RCON 后可用一致性热备份'
+                ? '服务正在运行但没有可用的 RCON：直接打包目录（跳过 session.lock）；开启 RCON 后可做一致性热备份'
                 : '服务已停止，可创建备份与恢复'}
           </span>
           <button className="btn primary" disabled={busy} onClick={() => void create()}>

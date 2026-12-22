@@ -2314,3 +2314,9 @@ input[type='checkbox'] {
 .task-row select.txt { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; font-size: 13px; padding: 6px 8px; outline: none; }
 .task-row input.txt:focus,
 .task-row select.txt:focus { border-color: rgba(52, 211, 153, 0.55); }
+
+/* 0.2.12 定时重启公告输入 */
+.task-row .task-announce-wrap { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 260px; flex-wrap: wrap; }
+.task-row .task-announce-wrap > .task-desc { flex: 1 1 180px; min-width: 0; }
+.task-row .task-announce { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px; flex: 0 0 auto; }
+.task-row .task-announce input.txt { width: 64px; text-align: right; padding: 4px 6px; }

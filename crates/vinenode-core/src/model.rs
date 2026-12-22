@@ -98,7 +98,7 @@ fn default_stable_secs() -> u64 {
     60
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     #[serde(default)]
     pub port: Option<u16>,
@@ -107,6 +107,19 @@ pub struct Health {
     pub startup_pattern: Option<String>,
     #[serde(default = "default_startup_timeout")]
     pub startup_timeout_secs: u64,
+    /// 运行中端口连续不可达超过这么多秒就当作卡死处理（结束进程并按重启策略接手）；0 = 不检测
+    #[serde(default = "default_hang_secs")]
+    pub hang_secs: u64,
+}
+
+fn default_hang_secs() -> u64 {
+    120
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self { port: None, startup_pattern: None, startup_timeout_secs: default_startup_timeout(), hang_secs: default_hang_secs() }
+    }
 }
 
 fn default_startup_timeout() -> u64 {
@@ -282,6 +295,9 @@ impl ServiceConfig {
             if self.health.startup_timeout_secs != default_startup_timeout() {
                 s.push_str(&format!("startup_timeout_secs = {}\n", self.health.startup_timeout_secs));
             }
+            if self.health.hang_secs != default_hang_secs() {
+                s.push_str(&format!("hang_secs = {}\n", self.health.hang_secs));
+            }
         }
 
         if self.control.stop_command.as_ref().is_some_and(|c| !c.is_empty()) || self.control.stop_timeout_secs != default_stop_timeout() {
@@ -333,7 +349,7 @@ mod tests {
                 ..Default::default()
             },
             restart: Restart::default(),
-            health: Health { port: Some(8787), startup_pattern: None, startup_timeout_secs: 120 },
+            health: Health { port: Some(8787), startup_pattern: None, startup_timeout_secs: 120, hang_secs: 120 },
             control: Control::default(),
             autostart: Autostart { enabled: true, trigger: "logon".into() },
             terminal: TerminalMode::Pipe,

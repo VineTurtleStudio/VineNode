@@ -15,6 +15,9 @@ pub struct DailyTask {
     pub time: String,
     #[serde(default)]
     pub command: String,
+    /// 仅 restart 任务：提前多少秒在游戏内公告（0 = 到点直接重启）
+    #[serde(default)]
+    pub announce_secs: u64,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 上次触发的日期（YYYY-MM-DD），保证一天只触发一次
@@ -81,6 +84,9 @@ pub fn validate(tasks: &[DailyTask]) -> Result<(), String> {
                 return Err("命令不能包含换行".into());
             }
         }
+        if t.announce_secs > 600 {
+            return Err("重启公告提前量最多 600 秒".into());
+        }
     }
     Ok(())
 }
@@ -92,6 +98,9 @@ pub fn set(data_dir: &Path, id: &str, mut tasks: Vec<DailyTask>) -> Result<Vec<D
     for t in tasks.iter_mut() {
         t.time = t.time.trim().to_string();
         t.command = t.command.trim().to_string();
+        if t.kind != "restart" {
+            t.announce_secs = 0;
+        }
         if let Some(o) = old.iter().find(|o| o.id == t.id) {
             // 时间或类型改了就当新任务处理，当天允许再次触发
             if o.time == t.time && o.kind == t.kind {
