@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupsData, fmtBytes, ServiceStatus } from './api';
+import { api, BackupSchedule, BackupsData, fmtBytes, ServiceStatus } from './api';
 
 type Props = {
   service: ServiceStatus;
@@ -7,10 +7,32 @@ type Props = {
   ask: (d: { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> | void }) => void;
 };
 
+const INTERVALS = [
+  [1, '每 1 小时'],
+  [2, '每 2 小时'],
+  [4, '每 4 小时'],
+  [6, '每 6 小时'],
+  [12, '每 12 小时'],
+  [24, '每天'],
+  [48, '每 2 天'],
+  [168, '每周'],
+] as [number, string][];
+
+function fmtTime(iso: string | null): string {
+  if (!iso) return '从未备份';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
 export default function BackupView({ service, onNotice, ask }: Props) {
   const [data, setData] = useState<BackupsData | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const [sched, setSched] = useState<BackupSchedule | null>(null);
+  const [schedDraft, setSchedDraft] = useState<{ enabled: boolean; interval_hours: number; keep: number } | null>(null);
+  const [schedErr, setSchedErr] = useState('');
 
   const load = useCallback(async () => {
     const res = await api.backups(service.id);
@@ -20,11 +42,52 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     } else {
       setError(res.error ?? '读取备份列表失败');
     }
+    const s = await api.backupSchedule(service.id);
+    if (s.ok && s.data) {
+      const sd = s.data as BackupSchedule;
+      setSched(sd);
+      setSchedDraft({ enabled: sd.enabled, interval_hours: sd.interval_hours, keep: sd.keep });
+      setSchedErr('');
+    } else {
+      setSched(null);
+      setSchedErr(s.error ?? '读取定时备份设置失败');
+    }
   }, [service.id]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 定时备份刚触发后，列表与上次时间可能过几秒才变；开着定时就周期刷新
+  useEffect(() => {
+    if (!sched?.enabled) return;
+    const t = window.setInterval(() => void load(), 10000);
+    return () => window.clearInterval(t);
+  }, [sched?.enabled, load]);
+
+  const schedDirty =
+    !!sched &&
+    !!schedDraft &&
+    (schedDraft.enabled !== sched.enabled ||
+      schedDraft.interval_hours !== sched.interval_hours ||
+      schedDraft.keep !== sched.keep);
+
+  const saveSchedule = async () => {
+    if (!schedDraft) return;
+    setBusy(true);
+    const res = await api.setBackupSchedule(service.id, schedDraft.enabled, schedDraft.interval_hours, schedDraft.keep);
+    setBusy(false);
+    if (!res.ok) {
+      onNotice(res.error ?? '保存定时备份设置失败');
+      return;
+    }
+    onNotice(
+      schedDraft.enabled
+        ? `已开启定时备份：${INTERVALS.find(([h]) => h === schedDraft.interval_hours)?.[1] ?? `每 ${schedDraft.interval_hours} 小时`}一次，保留最近 ${schedDraft.keep} 份。${sched?.enabled ? '' : '几秒后会先做第一份。'}`
+        : '已关闭定时备份。',
+    );
+    await load();
+  };
 
   const create = async () => {
     setBusy(true);
@@ -73,6 +136,74 @@ export default function BackupView({ service, onNotice, ask }: Props) {
 
   return (
     <div className="page">
+      <section className="card">
+        <h3>
+          定时自动备份
+          {sched?.enabled && <span className="tag tag-ok">已开启</span>}
+        </h3>
+        {schedErr && <div className="warn-box">{schedErr}</div>}
+        {sched && schedDraft && (
+          <>
+            <p className="hint">
+              守护会按间隔自动打包世界目录，并按保留份数清理旧备份；备份期间服务照常运行（跳过 session.lock），无需人工干预。
+              上次自动/手动备份记录：<b>{fmtTime(sched.last_run_at)}</b>
+            </p>
+            <div className="form-grid">
+              <div className="field">
+                <label>自动备份</label>
+                <label className="chk">
+                  <input
+                    type="checkbox"
+                    checked={schedDraft.enabled}
+                    onChange={(e) => setSchedDraft({ ...schedDraft, enabled: e.target.checked })}
+                  />
+                  <span>{schedDraft.enabled ? '开启' : '关闭'}</span>
+                </label>
+                <span className="hint">关闭后仍可手动点下方「立即备份世界」</span>
+              </div>
+              <div className="field">
+                <label>备份间隔</label>
+                <select
+                  value={schedDraft.interval_hours}
+                  onChange={(e) => setSchedDraft({ ...schedDraft, interval_hours: parseInt(e.target.value, 10) })}
+                >
+                  {INTERVALS.map(([h, label]) => (
+                    <option key={h} value={h}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint">刚开启（或距上次已超过间隔）时会先备份一份</span>
+              </div>
+              <div className="field">
+                <label>保留份数</label>
+                <input
+                  className="txt"
+                  type="text"
+                  inputMode="numeric"
+                  value={schedDraft.keep}
+                  onChange={(e) => setSchedDraft({ ...schedDraft, keep: parseInt(e.target.value.replace(/[^0-9]/g, ''), 10) || 1 })}
+                />
+                <span className="hint">只保留最新的 N 份 zip，多出的旧备份会被自动删除</span>
+              </div>
+            </div>
+            <div className="card-foot">
+              {schedDirty && <span className="dirty">定时备份设置有修改</span>}
+              <button
+                className="btn"
+                disabled={!schedDirty || busy}
+                onClick={() => setSchedDraft({ enabled: sched.enabled, interval_hours: sched.interval_hours, keep: sched.keep })}
+              >
+                放弃
+              </button>
+              <button className="btn primary" disabled={!schedDirty || busy} onClick={() => void saveSchedule()}>
+                保存定时设置
+              </button>
+            </div>
+          </>
+        )}
+      </section>
+
       <section className="card">
         <h3>
           世界备份

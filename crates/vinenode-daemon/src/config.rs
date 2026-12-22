@@ -344,3 +344,86 @@ pub fn delete_backup(data_dir: &Path, id: &str, file: &str) -> Result<Value, Str
     std::fs::remove_file(&path).map_err(|e| format!("删除失败: {e}"))?;
     Ok(json!({ "deleted": file }))
 }
+// ---------- scheduled backups (data/services/<id>/backup.json) ----------
+
+fn default_interval_hours() -> u64 {
+    6
+}
+fn default_keep() -> usize {
+    10
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackupSchedule {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_interval_hours")]
+    pub interval_hours: u64,
+    #[serde(default = "default_keep")]
+    pub keep: usize,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+}
+
+impl Default for BackupSchedule {
+    fn default() -> Self {
+        Self { enabled: false, interval_hours: default_interval_hours(), keep: default_keep(), last_run_at: None }
+    }
+}
+
+pub fn schedule_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("services").join(id).join("backup.json")
+}
+
+pub fn load_schedule(data_dir: &Path, id: &str) -> BackupSchedule {
+    std::fs::read_to_string(schedule_path(data_dir, id))
+        .ok()
+        .and_then(|t| serde_json::from_str::<BackupSchedule>(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_schedule(data_dir: &Path, id: &str, sched: &BackupSchedule) -> Result<(), String> {
+    let path = schedule_path(data_dir, id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(sched).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+/// 只更新 last_run_at，其余字段保持文件里的现值。
+pub fn touch_last_run(data_dir: &Path, id: &str, stamp: &str) {
+    let mut s = load_schedule(data_dir, id);
+    s.last_run_at = Some(stamp.to_string());
+    let _ = save_schedule(data_dir, id, &s);
+}
+
+pub fn schedule_json(s: &BackupSchedule) -> Value {
+    json!({
+        "enabled": s.enabled,
+        "interval_hours": s.interval_hours,
+        "keep": s.keep,
+        "last_run_at": s.last_run_at,
+    })
+}
+
+/// 只保留最新的 `keep` 份备份（文件名带时间戳，按名字倒序即新到旧），返回被删掉的文件名。
+pub fn prune_backups(data_dir: &Path, id: &str, keep: usize) -> Vec<String> {
+    let dir = backup_dir(data_dir, id);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("zip"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    let mut removed = Vec::new();
+    for p in files.into_iter().skip(keep.max(1)) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed.push(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        }
+    }
+    removed
+}

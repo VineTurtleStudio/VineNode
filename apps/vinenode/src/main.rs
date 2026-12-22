@@ -298,6 +298,104 @@ fn strip_mc_codes(s: &str) -> String {
     out.trim().to_string()
 }
 
+#[derive(serde::Serialize)]
+struct RconReply {
+    ok: bool,
+    output: String,
+    error: Option<String>,
+}
+
+/// 通过 RCON 给本机 Minecraft 服务器发一条命令（RCON 协议：长度 + id + type + 正文 + 两个 0 字节）。
+/// 用于服务由外部进程托管、没有 stdin 管道时的命令入口，也用于关闭/开启网络插件等场景。
+#[tauri::command]
+async fn rcon(port: u16, password: String, command: String) -> RconReply {
+    tauri::async_runtime::spawn_blocking(move || rcon_blocking(port, &password, &command))
+        .await
+        .unwrap_or_else(|e| RconReply { ok: false, output: String::new(), error: Some(format!("task failed: {e}")) })
+}
+
+fn rcon_packet(id: i32, kind: i32, body: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(body.len() + 10);
+    payload.extend_from_slice(&id.to_le_bytes());
+    payload.extend_from_slice(&kind.to_le_bytes());
+    payload.extend_from_slice(body.as_bytes());
+    payload.extend_from_slice(&[0, 0]);
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn read_rcon_packet<R: std::io::Read>(r: &mut R) -> std::io::Result<(i32, i32, String)> {
+    let mut lenb = [0u8; 4];
+    r.read_exact(&mut lenb)?;
+    let len = i32::from_le_bytes(lenb);
+    if !(10..=65536).contains(&len) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "rcon 包长度异常"));
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.read_exact(&mut buf)?;
+    let id = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let kind = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let body = &buf[8..buf.len() - 2];
+    Ok((id, kind, String::from_utf8_lossy(body).to_string()))
+}
+
+fn rcon_blocking(port: u16, password: &str, command: &str) -> RconReply {
+    use std::io::Write as _;
+    let fail = |msg: String| RconReply { ok: false, output: String::new(), error: Some(msg) };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("连接本机 RCON 端口 {port} 失败：{e}。先在「配置」里把 enable-rcon 设为 true 并重启服务")),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    if let Err(e) = stream.write_all(&rcon_packet(1, 3, password)) {
+        return fail(format!("发送认证失败：{e}"));
+    }
+    // 认证回复：有的实现先回一个空的 type=0 包，再回 type=2；id=-1 表示密码错
+    let mut authed = false;
+    for _ in 0..4 {
+        match read_rcon_packet(&mut stream) {
+            Ok((id, _kind, _)) => {
+                if id == 1 {
+                    authed = true;
+                    break;
+                }
+                if id == -1 {
+                    return fail("RCON 密码错误（server.properties 的 rcon.password 与登录时不一致）".into());
+                }
+            }
+            Err(e) => return fail(format!("读取认证回复失败：{e}")),
+        }
+    }
+    if !authed {
+        return fail("RCON 认证没有通过".into());
+    }
+
+    if let Err(e) = stream.write_all(&rcon_packet(2, 2, command)) {
+        return fail(format!("发送命令失败：{e}"));
+    }
+    let mut output = String::new();
+    for i in 0..16 {
+        if i == 1 {
+            // 第一条之后用短超时探测是否还有分包
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        match read_rcon_packet(&mut stream) {
+            Ok((id, _, body)) => {
+                if id == 2 {
+                    output.push_str(&body);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    RconReply { ok: true, output: output.trim().to_string(), error: None }
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -319,7 +417,7 @@ fn portable_webview_profile() -> PathBuf {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping])
+        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping, rcon])
         .setup(|app| {
             // If the daemon isn't already running, start it alongside the console.
             tauri::async_runtime::spawn(async move {

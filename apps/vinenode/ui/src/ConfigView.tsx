@@ -85,6 +85,45 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
     const backup = res.data?.backup ? `，原文件已备份为 ${res.data.backup}` : '';
     onNotice(`已保存 ${keys.length} 项${backup}。重启服务后生效。`);
     await load();
+    // 服务在跑：直接问要不要现在重启，省得再切到顶部点重启
+    if (service.status === 'running' || service.status === 'starting') {
+      ask({
+        title: '已保存，是否立即重启生效？',
+        body: '端口、游戏模式、白名单开关等设置需要重启服务才会生效。当前有玩家在线时，重启会让他们暂时断线。',
+        confirmLabel: '立即重启',
+        onConfirm: async () => {
+          const r = await api.restart(service.id);
+          if (!r.ok) {
+            onNotice(r.error ?? '重启失败');
+          } else {
+            onNotice('正在重启服务，稍候生效。');
+            onChanged();
+          }
+        },
+      });
+    }
+  };
+
+  /** 保存修改并直接重启（不需要再确认一次） */
+  const savePropsAndRestart = async () => {
+    const keys = Object.keys(changes);
+    if (keys.length === 0) return;
+    setBusy(true);
+    const res = await api.setProps(service.id, changes);
+    if (!res.ok) {
+      setBusy(false);
+      onNotice(res.error ?? '保存失败');
+      return;
+    }
+    const r = await api.restart(service.id);
+    setBusy(false);
+    if (!r.ok) {
+      onNotice(r.error ?? '重启失败');
+    } else {
+      onNotice(`已保存 ${keys.length} 项并重启，稍候生效。`);
+    }
+    await load();
+    onChanged();
   };
 
   const saveSettings = async () => {
@@ -245,7 +284,16 @@ export default function ConfigView({ service, onNotice, onChanged, ask, onRemove
             >
               放弃修改
             </button>
-            <button className="btn primary" disabled={Object.keys(changes).length === 0 || busy} onClick={() => void saveProps()}>
+            {(service.status === 'running' || service.status === 'starting') && (
+              <button className="btn primary" disabled={Object.keys(changes).length === 0 || busy} onClick={() => void savePropsAndRestart()}>
+                保存并重启
+              </button>
+            )}
+            <button
+              className={`btn ${service.status === 'running' || service.status === 'starting' ? '' : 'primary'}`}
+              disabled={Object.keys(changes).length === 0 || busy}
+              onClick={() => void saveProps()}
+            >
               保存修改
             </button>
           </div>

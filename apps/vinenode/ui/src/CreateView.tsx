@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, BuilderJob, EnvProbe, LoaderInfo, LoadersData, McVersionsData } from './api';
+import { api, BuilderJob, EnvProbe, LoaderInfo, LoadersData, McVersionsData, portBusy, ServiceStatus } from './api';
 
 type Kind = 'mc' | 'vinechat' | 'filebridge' | 'custom';
 
@@ -44,6 +44,21 @@ function minJavaFor(mc: string): number {
 }
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
+
+/** 小白模式的玩法预设：对应服务端加载器 */
+const PLAY_PRESETS: { id: 'vanilla' | 'paper' | 'fabric'; title: string; desc: string; tag?: string }[] = [
+  { id: 'paper', title: '插件服', desc: '性能好、支持插件，服主最常用', tag: '推荐' },
+  { id: 'vanilla', title: '原版生存', desc: '纯净原版，和朋友原样联机' },
+  { id: 'fabric', title: '模组服', desc: 'Fabric 内核，可加模组' },
+];
+
+/** 小白模式的内存预设 */
+const MEM_PRESETS: { label: string; xmx: string; xms: string }[] = [
+  { label: '2 GB · 2–3 人小服', xmx: '2G', xms: '1G' },
+  { label: '4 GB · 4–6 人（推荐）', xmx: '4G', xms: '2G' },
+  { label: '8 GB · 10 人左右', xmx: '8G', xms: '4G' },
+  { label: '12 GB · 大型模组/插件服', xmx: '12G', xms: '6G' },
+];
 
 const EMPTY_JOB: BuilderJob = {
   active: false,
@@ -138,6 +153,55 @@ export default function CreateView({ onDone, onNotice }: Props) {
   };
 
   // ================= Minecraft form =================
+  const [mcMode, setMcMode] = useState<'simple' | 'advanced'>('simple');
+  const [services, setServices] = useState<ServiceStatus[]>([]);
+  const [simple, setSimple] = useState<{ name: string; play: 'vanilla' | 'paper' | 'fabric'; mem: number; eula: boolean }>({
+    name: '',
+    play: 'paper',
+    mem: 1,
+    eula: false,
+  });
+
+  useEffect(() => {
+    void (async () => {
+      const r = await api.status();
+      if (r.ok && Array.isArray(r.data)) setServices(r.data as ServiceStatus[]);
+    })();
+  }, []);
+
+  const autoId = useMemo(() => {
+    const used = new Set(services.map((s) => s.id));
+    if (!used.has('mc')) return 'mc';
+    for (let i = 2; i < 100; i++) if (!used.has(`mc${i}`)) return `mc${i}`;
+    return 'mc';
+  }, [services]);
+
+  const autoPort = useMemo(() => {
+    const used = new Set(services.map((s) => s.port).filter((p): p is number => p != null));
+    let p = 25565;
+    while (used.has(p)) p++;
+    return p;
+  }, [services]);
+
+  // 预览与实际安装共用的空闲端口：跳过其他服务已登记的端口，也跳过被本机进程占用的端口
+  const [suggestedPort, setSuggestedPort] = useState<number | null>(null);
+  useEffect(() => {
+    if (kind !== 'mc') return;
+    let alive = true;
+    void (async () => {
+      let p = autoPort;
+      for (let i = 0; i < 50; i++) {
+        const takenByService = services.some((s) => s.port === p);
+        if (!takenByService && !(await portBusy(p))) break;
+        p++;
+      }
+      if (alive) setSuggestedPort(p);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [autoPort, services, kind]);
+
   const [versionsData, setVersionsData] = useState<McVersionsData | null>(null);
   const [versionsError, setVersionsError] = useState('');
   const [verFilter, setVerFilter] = useState<'release' | 'snapshot' | 'all'>('release');
@@ -219,6 +283,13 @@ export default function CreateView({ onDone, onNotice }: Props) {
     };
   }, [mcVersion]);
 
+  // 简易模式：玩法预设直接对应加载器；该加载器不可用时保留自动选择的结果
+  useEffect(() => {
+    if (mcMode !== 'simple' || !loaders) return;
+    const hit = loaders.find((l) => l.id === simple.play && l.available);
+    if (hit) setLoader(hit.id);
+  }, [loaders, simple.play, mcMode]);
+
   const versionOptions = useMemo(() => {
     const all = versionsData?.versions ?? [];
     if (verFilter === 'all') return all;
@@ -275,6 +346,84 @@ export default function CreateView({ onDone, onNotice }: Props) {
       java: mc.java,
     });
   };
+
+  const simpleLoader = loaders?.find((l) => l.id === loader) ?? null;
+  const simpleMem = MEM_PRESETS[simple.mem] ?? MEM_PRESETS[1];
+  const simpleChosenJava = javaList.find((j) => j.major >= needJava) ?? javaList[0] ?? null;
+  const simpleJavaOk = simpleChosenJava != null && simpleChosenJava.major >= needJava;
+  const simpleVersionOptions = useMemo(
+    () => (versionsData?.versions ?? []).filter((v) => v.type === 'release'),
+    [versionsData],
+  );
+
+  /** 小白一键安装：ID、目录、端口、Java、EULA、配置、启动全部自动决定 */
+  const submitSimple = async () => {
+    setFormError('');
+    if (!mcVersion) {
+      setFormError('版本列表还在加载，请稍候再试');
+      return;
+    }
+    if (!loader || !simpleLoader?.available) {
+      setFormError(`${mcVersion} 暂时没有可用的服务端内核，请换一个游戏版本`);
+      return;
+    }
+    if (!env) {
+      setFormError('环境探测还没完成；如果一直失败，请切到高级模式手动填写');
+      return;
+    }
+    if (!simple.eula) {
+      setFormError('需要先勾选同意 Minecraft EULA 才能安装');
+      return;
+    }
+    if (!simpleJavaOk) {
+      setFormError('');
+      // 小白模式：自动先下载缺失的 Java，下载完自动接着安装
+      setPendingSimple(true);
+      void downloadJava(needJava);
+      return;
+    }
+    if (submitting) return;
+    setSubmitting(true);
+    // 自动挑端口：既不能是其他已登记服务在用的端口，也不能被本机别的进程占用
+    let port = suggestedPort ?? autoPort;
+    for (let i = 0; i < 50; i++) {
+      const takenByService = services.some((s) => s.port === port);
+      if (!takenByService && !(await portBusy(port))) break;
+      port++;
+    }
+    setSubmitting(false);
+    const name = simple.name.trim() || '我的世界服务器';
+    void startJob({
+      kind: 'mc',
+      id: autoId,
+      name,
+      dir: `${env.dirs.mc_root}\\${autoId}`,
+      mc_version: mcVersion,
+      loader,
+      port,
+      xms: simpleMem.xms,
+      xmx: simpleMem.xmx,
+      motd: `${name} · VineNode`,
+      max_players: 20,
+      difficulty: 'normal',
+      gamemode: 'survival',
+      online_mode: true,
+      view_distance: 10,
+      autostart: true,
+      start_after: true,
+      accept_eula: true,
+      java: simpleChosenJava!.path,
+    });
+  };
+
+  /** 简易模式点了「一键安装」但缺 Java：记录一下，Java 下载完成后自动继续安装 */
+  const [pendingSimple, setPendingSimple] = useState(false);
+  useEffect(() => {
+    if (!pendingSimple || polling || !simpleJavaOk || !env || !loader || !mcVersion) return;
+    setPendingSimple(false);
+    void submitSimple();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingSimple, polling, simpleJavaOk, env, loader, mcVersion]);
 
   const downloadJava = (major: number) => {
     setFormError('');
@@ -506,12 +655,146 @@ export default function CreateView({ onDone, onNotice }: Props) {
 
       {formError && <div className="warn-box">{formError}</div>}
 
-      {/* ---------------- Minecraft ---------------- */}
-      {kind === 'mc' && (
+      {/* ---------------- Minecraft（简易模式：小白一键搭建） ---------------- */}
+      {kind === 'mc' && mcMode === 'simple' && (
+        <section className="card simple-build">
+          <h3>
+            一键搭建 Minecraft 服务器
+            <button className="link-btn" onClick={() => setMcMode('advanced')}>
+              切换到高级模式（自定义端口 / 目录 / 难度 / MOTD 等）
+            </button>
+          </h3>
+          <p className="hint">
+            只要选好游戏版本、玩法和内存：服务标识、目录、端口、Java、EULA、基础配置和首次启动都会自动搞定；安装完直接在 VineNode 里托管，不需要碰命令行。
+          </p>
+          <div className="form-grid">
+            <div className="field">
+              <label>服务器名字（选填）</label>
+              <input className="txt" value={simple.name} placeholder="我的世界服务器" onChange={(e) => setSimple({ ...simple, name: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>游戏版本</label>
+              <select value={mcVersion} onChange={(e) => setMcVersion(e.target.value)} disabled={!versionsData}>
+                {!versionsData && <option value="">加载版本列表…</option>}
+                {simpleVersionOptions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.id}
+                    {v.id === versionsData?.latest?.release ? '（最新正式版）' : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="hint">和朋友联机时选和他们一样的版本</span>
+            </div>
+            <div className="field span-3">
+              <label>玩法</label>
+              <div className="play-grid">
+                {PLAY_PRESETS.map((p) => {
+                  const av = loaders?.find((l) => l.id === p.id)?.available;
+                  return (
+                    <button
+                      key={p.id}
+                      className={`play-card ${simple.play === p.id ? 'active' : ''} ${av === false ? 'disabled' : ''}`}
+                      disabled={av === false}
+                      onClick={() => setSimple({ ...simple, play: p.id })}
+                    >
+                      <span className="play-title">
+                        {p.title}
+                        {p.tag && <span className="tag tag-dirty">{p.tag}</span>}
+                      </span>
+                      <span className="play-desc">
+                        {p.desc}
+                        {av === false ? ' · 该版本暂无此内核' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="field span-2">
+              <label>内存大小</label>
+              <select value={simple.mem} onChange={(e) => setSimple({ ...simple, mem: parseInt(e.target.value, 10) })}>
+                {MEM_PRESETS.map((m, i) => (
+                  <option key={m.label} value={i}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <span className="hint">按同时在线人数选即可，以后可以在「配置」里改</span>
+            </div>
+          </div>
+
+          <div className="simple-summary">
+            <div>
+              将自动完成：安装 <b>{simpleLoader?.label ?? '…'} {mcVersion}</b> → 写入 EULA 与基础配置 → 登记为服务「{autoId}」 → <b>启动并等你进服</b>
+            </div>
+            <div className="simple-meta">
+              <span>
+                端口 <b>{suggestedPort ?? autoPort}</b>
+              </span>
+              <span>
+                目录 <span className="mono">{env ? `${env.dirs.mc_root}\\${autoId}` : '探测中…'}</span>
+              </span>
+              <span>
+                内存 <b>{simpleMem.xmx}</b>
+              </span>
+              <span>
+                Java <b>{simpleJavaOk ? `Java ${simpleChosenJava?.major}` : `缺少 Java ${needJava}`}</b>
+              </span>
+            </div>
+          </div>
+
+          {versionsError && <div className="warn-box">版本列表获取失败：{versionsError}（请检查网络后重试）</div>}
+          {loadersError && !loadersBusy && <div className="warn-box">加载器查询失败：{loadersError}</div>}
+          {!simpleJavaOk && (
+            <div className="warn-box">
+              这个版本需要 Java {needJava}，本机{javaList.length ? `最高只有 Java ${javaList[0]?.major}` : '没有检测到 Java'}。
+              不用另外装：点下面按钮会自动下载 Temurin 运行时（约 45–55 MB），下载完自动继续安装并启动。
+              <div className="btn-row" style={{ marginTop: 8 }}>
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    setPendingSimple(true);
+                    downloadJava(needJava);
+                  }}
+                >
+                  下载 Java {needJava} 并继续安装
+                </button>
+              </div>
+            </div>
+          )}
+
+          <label className="chk eula-chk">
+            <input type="checkbox" checked={simple.eula} onChange={(e) => setSimple({ ...simple, eula: e.target.checked })} />
+            <span>
+              我已阅读并同意 Minecraft 最终用户许可协议（EULA），允许自动写入 <code>eula=true</code>
+            </span>
+          </label>
+
+          <div className="card-foot">
+            <button
+              className="btn primary big-btn"
+              disabled={submitting || !mcVersion || !loader}
+              onClick={() => void submitSimple()}
+            >
+              {submitting
+                ? '正在准备…'
+                : simpleJavaOk
+                  ? `一键安装并启动${simpleLoader ? `（${simpleLoader.label} ${mcVersion}）` : ''}`
+                  : `下载 Java ${needJava} 并一键安装${simpleLoader ? `（${simpleLoader.label} ${mcVersion}）` : ''}`}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* ---------------- Minecraft（高级模式） ---------------- */}
+      {kind === 'mc' && mcMode === 'advanced' && (
         <>
           <section className="card">
             <h3>
               版本与加载器
+              <button className="link-btn" onClick={() => setMcMode('simple')}>
+                返回简易模式
+              </button>
               <span className="hint">选择服务端内核；不可用的加载器会置灰并说明原因</span>
             </h3>
 

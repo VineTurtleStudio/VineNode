@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vinenode_core::{RestartPolicy, ServiceConfig, ServiceKind};
 
+use crate::config::{self as config_mod, BackupSchedule};
 use crate::owned::{self, Owned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -30,6 +31,8 @@ pub enum Ctrl {
     SetAuto { enabled: bool, reply: Reply },
     /// Graceful shutdown: stop the process (via stop command if configured, else kill) and reply once it has exited.
     Shutdown(Reply),
+    /// Replace the scheduled-backup settings held in shared state.
+    SetBackup { schedule: BackupSchedule, reply: Reply },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,9 @@ pub struct ExitInfo {
     /// requested | normal | oom | crash | spawn-failed
     pub kind: String,
     pub diag_file: Option<String>,
+    /// 崩溃原因的中文诊断提示（重启后可据此处理）
+    #[serde(default)]
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +65,8 @@ pub struct ServiceShared {
     pub ring: VecDeque<LogLine>,
     pub seq: u64,
     pub log_path: PathBuf,
+    /// 定时自动备份设置（与 data/services/<id>/backup.json 对应）
+    pub backup: BackupSchedule,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +157,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         ring: VecDeque::with_capacity(RING_CAP),
         seq: 0,
         log_path,
+        backup: config_mod::load_schedule(data_dir, &cfg.id),
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -314,6 +323,41 @@ pub fn audit(data_dir: &Path, service: &str, line: &str) {
     }
 }
 
+/// 按日志尾部猜一条最可能的原因和处理建议，给界面直接显示。
+/// 规则按可能性从高到低排，命中即返回。
+pub fn diagnose(kind: &str, tail: &[String]) -> Option<String> {
+    let joined = tail.join("\n");
+    let has = |needle: &str| joined.to_lowercase().contains(&needle.to_lowercase());
+    let first_hit = |needles: &[&str]| -> Option<String> {
+        tail.iter()
+            .find(|l| needles.iter().any(|n| l.to_lowercase().contains(&n.to_lowercase())))
+            .map(|l| l.trim().to_string())
+    };
+
+    if kind == "oom" || has("OutOfMemoryError") || has("GC overhead limit exceeded") {
+        return Some("java 内存不足（OutOfMemoryError）。到「配置」里把最大内存 Xmx 调大一些，或减少同时在线人数 / 插件 / 模组数量。".into());
+    }
+    if has("Address already in use") || has("FAILED TO BIND TO PORT") || has("BindException") {
+        return Some("端口被占用，服务器没能绑定端口。很可能另一个服务端实例还在运行；先停掉占用端口的进程再启动。".into());
+    }
+    if has("UnsupportedClassVersionError") || has("Compiled by a more recent version of the Java Runtime") {
+        return Some("Java 版本太旧，当前 Java 跑不了这个服务端。到「配置」-「运行设置」里换一个更新版本的 Java（或重新安装时选择更高版本）。".into());
+    }
+    if let Some(line) = first_hit(&["Unable to access jarfile", "Could not find or load main class", "NoSuchFileException"]) {
+        return Some(format!("启动文件（jar）缺失或路径不对，服务端没找到它。检查安装目录是否被移动/删除，或重新安装。相关日志：{line}"));
+    }
+    if let Some(line) = first_hit(&["java.lang.OutOfMemoryError"]) {
+        return Some(format!("java 内存不足。相关日志：{line}"));
+    }
+    if let Some(line) = first_hit(&["IllegalArgumentException", "Exception in thread", "java.lang.", "Caused by:"]) {
+        return Some(format!("日志里出现异常，通常是插件/模组或配置出错。相关日志：{line}"));
+    }
+    if kind == "crash" {
+        return Some("进程异常退出但没有留下明显错误日志。打开该服务的「日志」查看退出前最后几行；如果反复发生，请确认内存和服务端版本是否匹配。".into());
+    }
+    None
+}
+
 fn write_diag(
     data_dir: &Path,
     cfg: &ServiceConfig,
@@ -332,6 +376,7 @@ fn write_diag(
         uptime_secs: u64,
         classification: &'a str,
         hs_err: Option<String>,
+        hint: Option<String>,
         log_tail: Vec<String>,
     }
     let hs = std::fs::read_dir(&cfg.workdir)
@@ -348,6 +393,7 @@ fn write_diag(
         .flatten();
     let len = ring.len();
     let tail: Vec<String> = ring.iter().skip(len.saturating_sub(40)).map(|l| l.text.clone()).collect();
+    let hint = diagnose(kind, &tail);
     let diag = Diag {
         detected_at: Local::now().to_rfc3339(),
         service: &cfg.id,
@@ -356,6 +402,7 @@ fn write_diag(
         uptime_secs,
         classification: kind,
         hs_err: hs,
+        hint,
         log_tail: tail,
     };
     let dir = data_dir.join("services").join(&cfg.id).join("exit");
@@ -483,13 +530,38 @@ async fn run_service(
     let mut running_since: Option<Instant> = None;
     // set while a graceful Shutdown is in progress; answered once the process has actually exited
     let mut shutdown_reply: Option<Reply> = None;
+    // 定时备份：记录上次生效的设置签名，变化时重新计算下次备份时间
+    let mut sched_sig: Option<(bool, u64, usize)> = None;
+    let mut next_backup: Option<Instant> = None;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
         let cfg: ServiceConfig = shared.lock().unwrap().cfg.clone();
+        let sched = shared.lock().unwrap().backup.clone();
         let now = Instant::now();
+        let sig = (sched.enabled, sched.interval_hours, sched.keep);
+        if sched_sig != Some(sig) {
+            sched_sig = Some(sig);
+            next_backup = if sched.enabled {
+                let due_secs = sched
+                    .last_run_at
+                    .as_deref()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|last| {
+                        let due = last.with_timezone(&Local) + chrono::Duration::seconds((sched.interval_hours.max(1) * 3600) as i64);
+                        (due - Local::now()).num_seconds()
+                    });
+                // 刚启用或上次备份早就过期：几秒后先备份一次
+                Some(match due_secs {
+                    Some(s) if s > 0 => Instant::now() + Duration::from_secs(s as u64),
+                    _ => Instant::now() + Duration::from_secs(5),
+                })
+            } else {
+                None
+            };
+        }
         let mut next = now + Duration::from_secs(1);
-        for t in [stop_deadline, restart_at, start_deadline].into_iter().flatten() {
+        for t in [stop_deadline, restart_at, start_deadline, next_backup].into_iter().flatten() {
             if t < next {
                 next = t;
             }
@@ -524,7 +596,7 @@ async fn run_service(
                                     let diag = write_diag(&data_dir, &cfg, None, None, 0, "spawn-failed", &shared.lock().unwrap().ring);
                                     let mut s = shared.lock().unwrap();
                                     s.status = "crashed".into();
-                                    s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag });
+                                    s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag, hint: Some(format!("启动失败：{e}")) });
                                     log_daemon(&data_dir, &format!("{}: {e}", cfg.id));
                                     let _ = reply.send(Err(e));
                                 }
@@ -616,6 +688,10 @@ async fn run_service(
                         }
                         let _ = reply.send(Ok(()));
                     }
+                    Some(Ctrl::SetBackup { schedule, reply }) => {
+                        shared.lock().unwrap().backup = schedule;
+                        let _ = reply.send(Ok(()));
+                    }
                     Some(Ctrl::Shutdown(reply)) => {
                         restart_at = None;
                         pending_restart = false;
@@ -687,8 +763,14 @@ async fn run_service(
                     else if exit_code == Some(0) { "normal" }
                     else { "crash" };
                 let diag = write_diag(&data_dir, &cfg, last_pid, exit_code, uptime, kind, &shared.lock().unwrap().ring);
+                let hint = {
+                    let s = shared.lock().unwrap();
+                    let len = s.ring.len();
+                    let tail: Vec<String> = s.ring.iter().skip(len.saturating_sub(40)).map(|l| l.text.clone()).collect();
+                    diagnose(kind, &tail)
+                };
                 { let mut s = shared.lock().unwrap();
-                  s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone() });
+                  s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone(), hint });
                   s.started_at = None;
                 }
                 // seq is bumped by push_line; append the marker through it
@@ -759,7 +841,7 @@ async fn run_service(
                             s.started_at = None;
                             s.status = "stopped".into();
                             s.failures = 0;
-                            s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None });
+                            s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
                             uptime
                         };
                         push_line(&shared, 3, &format!("--- external process pid {pid} exited, uptime={uptime}s ---"), false);
@@ -767,6 +849,32 @@ async fn run_service(
                     }
                 }
                 let now_inst = Instant::now();
+                // 定时备份到点：在后台线程打包世界，完成后按保留份数清理旧备份
+                if let Some(nb) = next_backup {
+                    if now_inst >= nb {
+                        let d = data_dir.clone();
+                        let c = cfg.clone();
+                        let res = tokio::task::spawn_blocking(move || config_mod::create_backup(&d, &c))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                        match res {
+                            Ok(v) => {
+                                let removed = config_mod::prune_backups(&data_dir, &cfg.id, sched.keep.max(1));
+                                let stamp = Local::now().to_rfc3339();
+                                config_mod::touch_last_run(&data_dir, &cfg.id, &stamp);
+                                shared.lock().unwrap().backup.last_run_at = Some(stamp);
+                                let extra = if removed.is_empty() { String::new() } else { format!("，清理旧备份 {}", removed.len()) };
+                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节{}）---", v["file"], v["bytes"], extra), false);
+                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {}", v["file"]));
+                            }
+                            Err(e) => {
+                                push_line(&shared, 3, &format!("--- 定时备份失败：{e} ---"), false);
+                                log_daemon(&data_dir, &format!("{}: scheduled backup failed: {e}", cfg.id));
+                            }
+                        }
+                        next_backup = Some(Instant::now() + Duration::from_secs(sched.interval_hours.max(1) * 3600));
+                    }
+                }
                 if let Some(sd) = stop_deadline {
                     if now_inst >= sd {
                         stop_deadline = None;
@@ -790,7 +898,7 @@ async fn run_service(
                                 let diag = write_diag(&data_dir, &cfg, None, None, 0, "spawn-failed", &shared.lock().unwrap().ring);
                                 let mut s = shared.lock().unwrap();
                                 s.failures += 1;
-                                s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag });
+                                s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: 0, kind: "spawn-failed".into(), diag_file: diag, hint: Some(format!("启动失败：{e}")) });
                                 if s.failures > cfg.restart.max_failures { s.status = "crashed".into(); }
                                 else { s.status = "backoff".into(); restart_at = Some(Instant::now() + Duration::from_secs(5)); }
                                 log_daemon(&data_dir, &format!("{}: {e}", cfg.id));

@@ -49,6 +49,9 @@ pub enum Request {
         autostart: Option<bool>,
     },
     Backups { id: String },
+    /// Automatic world-backup schedule (backup.json).
+    BackupSchedule { id: String },
+    SetBackupSchedule { id: String, enabled: bool, interval_hours: u64, keep: usize },
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },

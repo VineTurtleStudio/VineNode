@@ -372,6 +372,7 @@ export default function App() {
                     上次退出：<b>{exitKindLabel(selected.last_exit.kind)}</b>，退出码 {selected.last_exit.code ?? '—'}，运行 {fmtUptime(selected.last_exit.uptime_secs)}
                     {selected.failures > 0 && <> · 连续失败 {selected.failures} 次</>}
                     {selected.last_exit.diag_file && <span className="path">诊断：{selected.last_exit.diag_file}</span>}
+                    {selected.last_exit.hint && <div className="exit-hint">排查建议：{selected.last_exit.hint}</div>}
                   </div>
                 )}
               </section>

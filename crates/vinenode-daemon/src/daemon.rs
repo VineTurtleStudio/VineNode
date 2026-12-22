@@ -285,6 +285,45 @@ impl Daemon {
                 Some(_) => Response::ok(crate::config::list_backups(&self.data_dir, &id)),
                 None => Response::err(format!("unknown service '{id}'")),
             },
+            Request::BackupSchedule { id } => match self.find(&id) {
+                Some(h) => {
+                    let s = h.shared.lock().unwrap();
+                    Response::ok(crate::config::schedule_json(&s.backup))
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::SetBackupSchedule { id, enabled, interval_hours, keep } => {
+                if self.find(&id).is_none() {
+                    return Response::err(format!("unknown service '{id}'"));
+                }
+                if interval_hours == 0 || interval_hours > 24 * 7 {
+                    return Response::err("备份间隔应为 1–168 小时");
+                }
+                if keep == 0 || keep > 200 {
+                    return Response::err("保留份数应为 1–200");
+                }
+                let mut sched = crate::config::load_schedule(&self.data_dir, &id);
+                let was_enabled = sched.enabled;
+                sched.enabled = enabled;
+                sched.interval_hours = interval_hours;
+                sched.keep = keep;
+                // 重新开启时清掉上次时间，让守护尽快先做一份
+                if enabled && !was_enabled {
+                    sched.last_run_at = None;
+                }
+                if let Err(e) = crate::config::save_schedule(&self.data_dir, &id, &sched) {
+                    return Response::err(e);
+                }
+                if let Err(e) = self.ctrl(&id, |r| Ctrl::SetBackup { schedule: sched.clone(), reply: r }).await {
+                    return Response::err(e);
+                }
+                audit(
+                    &self.data_dir,
+                    &id,
+                    &format!("backup schedule: enabled={enabled} every {interval_hours}h keep {keep}"),
+                );
+                Response::ok(crate::config::schedule_json(&sched))
+            }
             Request::BackupCreate { id } => match self.cfg_of(&id) {
                 Some(cfg) => {
                     let data_dir = self.data_dir.clone();

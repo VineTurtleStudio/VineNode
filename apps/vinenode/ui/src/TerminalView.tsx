@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { api, LogLine } from './api';
+import { api, getRconConfig, LogLine, RconConfig, rconCall } from './api';
 
 type Props = {
   serviceId: string;
@@ -34,10 +34,30 @@ function paint(text: string): string {
 
 export default function TerminalView({ serviceId, kind, running, external, onNotice }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<string[]>([]);
   const histIdx = useRef<number>(-1);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [rconCfg, setRconCfg] = useState<RconConfig | null>(null);
+
+  // 外部进程没有 stdin，但若服务器开了 RCON 仍可以发命令：定期读取 server.properties 里的 RCON 设置
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      const c = await getRconConfig(serviceId);
+      if (alive) setRconCfg(c);
+    };
+    void load();
+    const t = window.setInterval(() => void load(), 8000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [serviceId, running]);
+
+  const rconUsable = !!external && !!rconCfg?.enabled;
+  const canSend = running || rconUsable;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -53,6 +73,7 @@ export default function TerminalView({ serviceId, kind, running, external, onNot
       scrollback: 10000,
       theme: { background: '#0b1220', foreground: '#d7e0ea', cursor: '#0b1220' },
     });
+    termRef.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
@@ -100,20 +121,46 @@ export default function TerminalView({ serviceId, kind, running, external, onNot
 
     return () => {
       alive = false;
+      termRef.current = null;
       window.clearInterval(timer);
       ro.disconnect();
       term.dispose();
     };
   }, [serviceId]);
 
+  /** 发给服务：运行中走 stdin；外部进程 + 已开 RCON 走远程控制台 */
+  const dispatch = async (line: string): Promise<boolean> => {
+    if (running) {
+      const res = await api.send(serviceId, line);
+      if (!res.ok) {
+        onNotice(res.error ?? '发送失败');
+        return false;
+      }
+      return true;
+    }
+    if (rconUsable && rconCfg) {
+      const term = termRef.current;
+      term?.writeln(`\x1b[36m> ${line}  \x1b[90m（RCON）\x1b[0m`);
+      const r = await rconCall(rconCfg.port, rconCfg.password, line);
+      if (!r.ok) {
+        onNotice(r.error ?? 'RCON 发送失败');
+        term?.writeln(`\x1b[31m[RCON] ${r.error ?? '失败'}\x1b[0m`);
+        return false;
+      }
+      if (r.output) {
+        for (const l of r.output.split(/\r?\n/)) term?.writeln(`\x1b[90m${l}\x1b[0m`);
+      }
+      return true;
+    }
+    onNotice(external ? '外部进程没有输入管道；在「配置」里把 enable-rcon 设为 true 并重启后，可用 RCON 发命令' : '服务未运行，启动后再发送');
+    return false;
+  };
+
   const submit = async () => {
     const line = input.trim();
     if (!line) return;
-    const res = await api.send(serviceId, line);
-    if (!res.ok) {
-      onNotice(res.error ?? '发送失败');
-      return;
-    }
+    const ok = await dispatch(line);
+    if (!ok) return;
     setHistory((h) => [...h.slice(-99), line]);
     histIdx.current = -1;
     setInput('');
@@ -144,8 +191,7 @@ export default function TerminalView({ serviceId, kind, running, external, onNot
   };
 
   const sendLine = async (line: string) => {
-    const res = await api.send(serviceId, line);
-    if (!res.ok) onNotice(res.error ?? `发送「${line}」失败`);
+    await dispatch(line);
   };
 
   return (
@@ -157,13 +203,14 @@ export default function TerminalView({ serviceId, kind, running, external, onNot
             <button
               key={q.line}
               className="chip"
-              title={running ? q.hint : external ? '外部进程无法发送指令' : '服务未运行，启动后可用'}
-              disabled={!running}
+              title={canSend ? q.hint : external ? '外部进程无法发送指令（可在配置里开启 RCON）' : '服务未运行，启动后可用'}
+              disabled={!canSend}
               onClick={() => void sendLine(q.line)}
             >
               {q.label}
             </button>
           ))}
+          {rconUsable && <span className="chip on">RCON 远程控制台已连接</span>}
         </div>
       )}
       <div className="terminal-host" ref={hostRef} onClick={() => inputRef.current?.focus()} />
@@ -175,16 +222,18 @@ export default function TerminalView({ serviceId, kind, running, external, onNot
           placeholder={
             running
               ? '输入命令后回车，发送到服务 stdin（↑/↓ 翻历史）'
-              : external
-                ? '外部进程：只能查看输出，无法发送命令'
-                : '服务未运行，启动后可发送命令'
+              : rconUsable
+                ? '外部进程：通过 RCON 发送命令（↑/↓ 翻历史）'
+                : external
+                  ? '外部进程：只能查看输出；在配置里开启 RCON 后可发命令'
+                  : '服务未运行，启动后可发送命令'
           }
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKeyDown}
           spellCheck={false}
           autoComplete="off"
         />
-        <button onClick={() => void submit()} disabled={!input.trim()}>
+        <button onClick={() => void submit()} disabled={!input.trim() || !canSend}>
           发送
         </button>
       </div>

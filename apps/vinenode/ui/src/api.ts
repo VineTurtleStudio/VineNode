@@ -6,6 +6,7 @@ export type ExitInfo = {
   uptime_secs: number;
   kind: string;
   diag_file: string | null;
+  hint?: string | null;
 };
 
 export type ServiceStatus = {
@@ -109,7 +110,58 @@ export type PlayerAction =
   | 'ban-ip'
   | 'unban-ip';
 
+export type BackupSchedule = {
+  enabled: boolean;
+  interval_hours: number;
+  keep: number;
+  last_run_at: string | null;
+};
+
+export type RconConfig = {
+  enabled: boolean;
+  port: number;
+  password: string;
+};
+
+export type RconReply = { ok: boolean; output: string; error?: string | null };
+
+/** 直接调用 Tauri 侧的 RCON 客户端（连本机 127.0.0.1:port）。 */
+export async function rconCall(port: number, password: string, command: string): Promise<RconReply> {
+  try {
+    return await invoke<RconReply>('rcon', { port, password, command });
+  } catch (e) {
+    return { ok: false, output: '', error: String(e) };
+  }
+}
+
+/** 从 server.properties 读出 RCON 设置（未配置返回 null）。 */
+export async function getRconConfig(serviceId: string): Promise<RconConfig | null> {
+  const r = await api.props(serviceId);
+  if (!r.ok || !r.data) return null;
+  const map: Record<string, string> = {};
+  for (const e of (r.data.entries ?? []) as { key: string; value: string }[]) map[e.key] = e.value;
+  const password = map['rcon.password'] ?? '';
+  return {
+    enabled: (map['enable-rcon'] ?? 'false').toLowerCase() === 'true' && password.length > 0,
+    port: parseInt(map['rcon.port'] ?? '25575', 10) || 25575,
+    password,
+  };
+}
+
+/** 随机生成 RCON 密码（不含易混淆字符）。 */
+export function randomPassword(len = 16): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  const buf = new Uint32Array(len);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < len; i++) out += chars[buf[i] % chars.length];
+  return out;
+}
+
 export const api = {
+  backupSchedule: (id: string) => vn({ cmd: 'backup-schedule', id }),
+  setBackupSchedule: (id: string, enabled: boolean, interval_hours: number, keep: number) =>
+    vn({ cmd: 'set-backup-schedule', id, enabled, interval_hours, keep }),
   players: (id: string) => vn({ cmd: 'players', id }),
   playerAction: (id: string, action: PlayerAction, target: string, extra: { level?: number; reason?: string } = {}) =>
     vn({ cmd: 'player-action', id, action, target, ...extra }),
