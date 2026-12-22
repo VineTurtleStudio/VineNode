@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, DaemonInfo, desktopNotify, fmtBytes, fmtUptime, HistoryData, HistoryPoint, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
+import { api, DaemonInfo, desktopNotify, fmtBytes, fmtUptime, HistoryData, HistoryPoint, McPing, mcPing, PlayerEvent, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
@@ -37,6 +37,7 @@ export default function App() {
   const noticeTimer = useRef<number | undefined>(undefined);
   const prevStatus = useRef<Record<string, string>>({});
   const prevConn = useRef<boolean | null>(null);
+  const prevEventSeq = useRef<Record<string, number>>({});
   const tickCount = useRef(0);
 
   const toast = useCallback((msg: string) => {
@@ -74,6 +75,19 @@ export default function App() {
             }
           }
           prevStatus.current[s.id] = s.status;
+          // 玩家进出服提醒：只播报首次拉取之后的新事件（第一次见到服务时只记基线，不补弹旧事件）
+          const evLast = s.last_event_seq ?? 0;
+          const evBefore = prevEventSeq.current[s.id];
+          if (evBefore !== undefined && evLast > evBefore && Array.isArray(s.player_events)) {
+            const fresh = (s.player_events as PlayerEvent[]).filter((e) => e.seq > evBefore);
+            for (const ev of fresh.slice(-5)) {
+              const text = ev.kind === 'join' ? `${ev.name} 加入了 ${s.name}` : ev.kind === 'leave' ? `${ev.name} 退出了 ${s.name}` : '';
+              if (!text) continue;
+              pushDesktop(`VineNode：${s.name}`, text);
+              toast(text);
+            }
+          }
+          prevEventSeq.current[s.id] = evLast;
         }
         setServices(list);
         const wasConnected = prevConn.current;
@@ -104,7 +118,7 @@ export default function App() {
       setConnected(false);
       setConnError(String(e));
     }
-  }, [pushDesktop]);
+  }, [pushDesktop, toast]);
 
   useEffect(() => {
     void tick();
@@ -456,7 +470,14 @@ export default function App() {
                   <Stat label="常驻内存" value={selected.mem_bytes != null ? fmtBytes(selected.mem_bytes) : '—'} />
                   <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
                   <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
-                  {selected.kind === 'mc-java' && selected.tps && (
+                  {selected.kind === 'mc-java' && selected.mspt != null && (
+      <Stat
+        className="stat-tps"
+        label="平均 MSPT"
+        value={`${selected.mspt.toFixed(1)} ms`}
+      />
+    )}
+    {selected.kind === 'mc-java' && selected.tps && (
                     <Stat
                       className="stat-tps"
                       label="TPS 1m / 5m / 15m"
@@ -664,12 +685,15 @@ function TrendStrip({ service }: { service: ServiceStatus }) {
   const memPts = hist.filter((p) => p.mem_bytes != null).map((p) => p.mem_bytes as number);
   const tpsPts = hist.filter((p) => p.tps != null).map((p) => p.tps as number);
   const playerPts = hist.filter((p) => p.players != null).map((p) => p.players as number);
+  const msptPts = hist.filter((p) => p.mspt != null).map((p) => p.mspt as number);
   const hasTps = service.kind === 'mc-java' && tpsPts.length > 0;
   const hasPlayers = service.kind === 'mc-java' && playerPts.length > 0;
-  if (memPts.length < 2 && tpsPts.length < 2 && playerPts.length < 2) return null;
+  const hasMspt = service.kind === 'mc-java' && msptPts.length > 0;
+  if (memPts.length < 2 && tpsPts.length < 2 && playerPts.length < 2 && msptPts.length < 2) return null;
   const memLast = memPts.length > 0 ? memPts[memPts.length - 1] : null;
   const tpsLast = tpsPts.length > 0 ? tpsPts[tpsPts.length - 1] : null;
   const playersLast = playerPts.length > 0 ? playerPts[playerPts.length - 1] : null;
+  const msptLast = msptPts.length > 0 ? msptPts[msptPts.length - 1] : null;
   return (
     <div className="trend-strip">
       {memPts.length >= 2 && (
@@ -696,7 +720,16 @@ function TrendStrip({ service }: { service: ServiceStatus }) {
             <span className="stat-label">玩家数趋势 · 最近 {(playerPts.length * 10 / 60).toFixed(0) || 1} 分钟</span>
             <span className="trend-now">{playersLast != null ? `${playersLast} 人` : '—'}</span>
           </div>
-          <Sparkline values={playerPts} stroke="#fbbf24" fill="rgba(251, 191, 36, 0.16)" min={0} />
+          <Sparkline values={playerPts} stroke="#fb923c" fill="rgba(251, 146, 60, 0.16)" min={0} />
+        </div>
+      )}
+      {hasMspt && (
+        <div className="trend-card">
+          <div className="trend-head">
+            <span className="stat-label">MSPT 趋势 · 最近 {(msptPts.length * 10 / 60).toFixed(0) || 1} 分钟</span>
+            <span className="trend-now">{msptLast != null ? `${msptLast.toFixed(1)} ms` : '—'}</span>
+          </div>
+          <Sparkline values={msptPts} stroke={msptLast != null && msptLast > 50 ? '#f87171' : '#a78bfa'} fill={msptLast != null && msptLast > 50 ? 'rgba(248, 113, 113, 0.16)' : 'rgba(167, 139, 250, 0.16)'} min={0} />
         </div>
       )}
     </div>

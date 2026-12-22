@@ -81,6 +81,22 @@ pub struct ServiceShared {
     pub history: Vec<HistoryPoint>,
     /// 最近一次 RCON `list` 拿到的在线玩家数
     pub players_now: Option<u32>,
+    /// 最近一次 RCON `mspt` 拿到的平均 tick 耗时（毫秒，Paper 系）
+    pub mspt: Option<f64>,
+    /// 最近的玩家进出服事件（最多保留 50 条）
+    pub player_events: Vec<PlayerEvent>,
+    pub event_seq: u64,
+}
+
+/// 玩家进出服事件（从服务端日志解析）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlayerEvent {
+    pub seq: u64,
+    /// unix 秒
+    pub ts: i64,
+    /// join / leave
+    pub kind: String,
+    pub name: String,
 }
 
 /// 趋势曲线的一个采样点
@@ -95,6 +111,9 @@ pub struct HistoryPoint {
     /// 在线玩家数（仅 MC + RCON，60 秒更新一次）
     #[serde(default)]
     pub players: Option<u32>,
+    /// 平均 MSPT（毫秒，仅 MC + RCON 且服务端支持 `mspt` 命令）
+    #[serde(default)]
+    pub mspt: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +135,14 @@ pub struct ServiceStatus {
     /// 最近一次 RCON 采样的 TPS（[1m, 5m, 15m]），没开 RCON 或没采到就是 None
     #[serde(default)]
     pub tps: Option<[f64; 3]>,
+    /// 最近一次 RCON `mspt` 采样的平均 tick 耗时（毫秒）
+    #[serde(default)]
+    pub mspt: Option<f64>,
+    /// 最近的玩家进出服事件（最多 20 条）
+    #[serde(default)]
+    pub player_events: Vec<PlayerEvent>,
+    #[serde(default)]
+    pub last_event_seq: u64,
 }
 
 #[derive(Clone)]
@@ -149,6 +176,12 @@ impl ServiceHandle {
             port: s.cfg.health.port,
             mem_bytes,
             tps: s.tps.map(|(a, b, c)| [a, b, c]),
+            mspt: s.mspt,
+            player_events: {
+                let len = s.player_events.len();
+                s.player_events.iter().skip(len.saturating_sub(20)).cloned().collect()
+            },
+            last_event_seq: s.event_seq,
         }
     }
 
@@ -194,6 +227,9 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         tps: None,
         history: Vec::new(),
         players_now: None,
+        mspt: None,
+        player_events: Vec::new(),
+        event_seq: 0,
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -596,6 +632,45 @@ fn parse_list_count(text: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+/// 解析 Paper/Spigot `mspt` 的返回，例如：
+/// `Server tick times (avg/min): 3.12/0.85 ms`（部分版本是 `Average MSPT: 3.12`）。
+/// 取冒号后的第一个数字作为平均 tick 耗时（毫秒）。
+fn parse_mspt(text: &str) -> Option<f64> {
+    let idx = text.rfind(':')?;
+    let rest = &text[idx + 1..];
+    let clean: String = rest
+        .chars()
+        .map(|c| if c.is_ascii_digit() || c == '.' { c } else { ' ' })
+        .collect();
+    let first = clean.split_whitespace().next()?;
+    let v = first.parse::<f64>().ok()?;
+    if v.is_finite() && v >= 0.0 { Some(v) } else { None }
+}
+
+/// 从一行服务端日志里识别玩家进服 / 退服：
+/// `[13:05:22] [Server thread/INFO]: Steve joined the game`（Paper 还可能在名字后带 `(127.0.0.1)`）
+fn parse_player_event(text: &str) -> Option<(&'static str, String)> {
+    let (head, kind) = if let Some(i) = text.find(" joined the game") {
+        (&text[..i], "join")
+    } else if let Some(i) = text.find(" left the game") {
+        (&text[..i], "leave")
+    } else {
+        return None;
+    };
+    let mut name = head.rsplit("]: ").next()?.trim();
+    // 聊天前缀之类的 `[Not Secure] ` 去掉
+    while let Some(rest) = name.strip_prefix('[') {
+        match rest.find("] ") {
+            Some(i) => name = rest[i + 2..].trim(),
+            None => return None,
+        }
+    }
+    if name.is_empty() || name.len() > 24 || name.contains(' ') || name.contains('[') || name.contains(']') {
+        return None;
+    }
+    Some((kind, name.to_string()))
+}
+
 /// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
 fn countdown_marks(total: u64) -> Vec<u64> {
     let mut v = vec![total];
@@ -639,6 +714,7 @@ async fn run_service(
     // TPS 采样（MC + 开启 RCON）：上次采样时间、连续低 TPS 次数
     let mut last_tps_probe: Option<Instant> = None;
     let mut low_tps_streak: u32 = 0;
+    let mut high_mspt_streak: u32 = 0;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
@@ -902,6 +978,22 @@ async fn run_service(
                             running_since = Some(Instant::now());
                             start_deadline = None;
                         }
+                        if cfg.kind == vinenode_core::ServiceKind::McJava {
+                            if let Some((kind, name)) = parse_player_event(&l.text) {
+                                {
+                                    let mut s = shared.lock().unwrap();
+                                    s.event_seq += 1;
+                                    let seq = s.event_seq;
+                                    s.player_events.push(PlayerEvent { seq, ts: Local::now().timestamp(), kind: kind.to_string(), name: name.clone() });
+                                    if s.player_events.len() > 50 {
+                                        let excess = s.player_events.len() - 50;
+                                        s.player_events.drain(0..excess);
+                                    }
+                                }
+                                log_daemon(&data_dir, &format!("{}: player {kind} {name}", cfg.id));
+                                audit(&data_dir, &cfg.id, &format!("player {kind}: {name}"));
+                            }
+                        }
                     }
                     None => { line_rx = None; }
                 }
@@ -942,7 +1034,7 @@ async fn run_service(
                 { let mut s = shared.lock().unwrap();
                   s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone(), hint });
                   s.started_at = None;
-                  s.tps = None; s.history.clear(); s.players_now = None;
+                  s.tps = None; s.mspt = None; s.history.clear(); s.players_now = None;
                 }
                 // seq is bumped by push_line; append the marker through it
                 push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
@@ -1011,7 +1103,7 @@ async fn run_service(
                             s.pid = None;
                             s.started_at = None;
                             s.failures = 0;
-                            s.tps = None; s.history.clear(); s.players_now = None;
+                            s.tps = None; s.mspt = None; s.history.clear(); s.players_now = None;
                             s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
                             (uptime, s.auto_restart, cfg.restart.policy)
                         };
@@ -1231,7 +1323,8 @@ async fn run_service(
                             let mut s = shared.lock().unwrap();
                             let tps1 = s.tps.map(|t| t.0);
                             let players = s.players_now;
-                            s.history.push(HistoryPoint { ts: Local::now().timestamp(), mem_bytes: mem, tps: tps1, players });
+                            let mspt = s.mspt;
+                            s.history.push(HistoryPoint { ts: Local::now().timestamp(), mem_bytes: mem, tps: tps1, players, mspt });
                             if s.history.len() > 360 {
                                 let excess = s.history.len() - 360;
                                 s.history.drain(0..excess);
@@ -1241,10 +1334,10 @@ async fn run_service(
                 }
                 // TPS 采样：MC 服务运行中且开了 RCON 时，每 60 秒发一次 `tps`（Paper/Spigot 命令）
                 if cfg.kind == vinenode_core::ServiceKind::McJava {
-                    let (can, rcon, tps_present) = {
+                    let (can, rcon) = {
                         let s = shared.lock().unwrap();
                         let can = (s.status == "running" || s.status == "external") && s.pid.is_some();
-                        (can, config_mod::rcon_settings(&s.cfg), s.tps.is_some())
+                        (can, config_mod::rcon_settings(&s.cfg))
                     };
                     if can {
                         let due = last_tps_probe.map(|t| now_inst.duration_since(t) >= Duration::from_secs(60)).unwrap_or(true);
@@ -1258,6 +1351,7 @@ async fn run_service(
                                         shared.lock().unwrap().players_now = Some(n);
                                     }
                                 }
+                                let pw3 = pw.clone();
                                 let res = tokio::task::spawn_blocking(move || crate::rcon::exec(port, &pw, "tps"))
                                     .await
                                     .unwrap_or_else(|e| Err(format!("task failed: {e}")));
@@ -1281,13 +1375,40 @@ async fn run_service(
                                         }
                                     }
                                 }
+                                // MSPT：Paper 系支持 `mspt` 命令，平均单 tick 耗时超过 50ms 说明已经在掉 TPS 的边缘
+                                let mres = tokio::task::spawn_blocking(move || crate::rcon::exec(port, &pw3, "mspt"))
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                if let Ok(mtext) = mres {
+                                    if let Some(m) = parse_mspt(&mtext) {
+                                        shared.lock().unwrap().mspt = Some(m);
+                                        if m > 50.0 {
+                                            high_mspt_streak += 1;
+                                            if high_mspt_streak == 3 {
+                                                push_line(
+                                                    &shared,
+                                                    3,
+                                                    &format!("--- 服务器主线程负载偏高：平均 MSPT {:.1} ms（连续 3 次采样超过 50 ms），留意实体/红石/区块加载 ---", m),
+                                                    false,
+                                                );
+                                                log_daemon(&data_dir, &format!("{}: high mspt {:.1}ms for 3 samples", cfg.id, m));
+                                                audit(&data_dir, &cfg.id, &format!("high mspt warning: avg={:.1}ms", m));
+                                            }
+                                        } else {
+                                            high_mspt_streak = 0;
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
                         last_tps_probe = None;
                         low_tps_streak = 0;
-                        if tps_present {
-                            shared.lock().unwrap().tps = None;
+                        high_mspt_streak = 0;
+                        {
+                            let mut s = shared.lock().unwrap();
+                            if s.tps.is_some() { s.tps = None; }
+                            if s.mspt.is_some() { s.mspt = None; }
                         }
                     }
                 }
@@ -1378,5 +1499,27 @@ async fn run_service(
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_join_leave_lines() {
+        assert_eq!(parse_player_event("[13:05:22] [Server thread/INFO]: Steve joined the game"), Some(("join", "Steve".to_string())));
+        assert_eq!(parse_player_event("[13:06:01] [Server thread/INFO]: Steve left the game"), Some(("leave", "Steve".to_string())));
+        assert_eq!(parse_player_event("[13:05:22] [Server thread/INFO]: Alex_99 joined the game"), Some(("join", "Alex_99".to_string())));
+        assert_eq!(parse_player_event("[13:05:22] [Server thread/INFO]: [Not Secure] Steve joined the game"), Some(("join", "Steve".to_string())));
+        assert_eq!(parse_player_event("[13:05:22] [Server thread/INFO]: Steve lost connection: Disconnected"), None);
+        assert_eq!(parse_player_event("joined the game"), None);
+    }
+
+    #[test]
+    fn mspt_formats() {
+        assert_eq!(parse_mspt("Server tick times (avg/min): 3.12/0.85 ms"), Some(3.12));
+        assert_eq!(parse_mspt("Average MSPT: 6.0"), Some(6.0));
+        assert_eq!(parse_mspt("§aServer tick times (avg/min): §e20.5§f/§a1.2 §fms"), Some(20.5));
+        assert_eq!(parse_mspt("Unknown or incomplete command"), None);
     }
 }

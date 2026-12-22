@@ -46,7 +46,12 @@ export type ServiceStatus = {
   port: number | null;
   mem_bytes: number | null;
   tps?: [number, number, number] | null;
+  mspt?: number | null;
+  player_events?: PlayerEvent[];
+  last_event_seq?: number;
 };
+
+export type PlayerEvent = { seq: number; ts: number; kind: 'join' | 'leave' | string; name: string };
 
 export type LogLine = { seq: number; text: string };
 
@@ -436,7 +441,7 @@ export type BackupVerify = { file: string; ok: boolean; problems: string[]; file
 export type OffsiteData = { dir: string | null; items: BackupItem[] };
 export type LeftoverItem = { name: string; is_dir: boolean; bytes: number; modified: string | null };
 export type LeftoversData = { workdir: string; items: LeftoverItem[]; total_bytes: number };
-export type HistoryPoint = { ts: number; mem_bytes: number | null; tps: number | null; players?: number | null };
+export type HistoryPoint = { ts: number; mem_bytes: number | null; tps: number | null; players?: number | null; mspt?: number | null };
 export type HistoryData = { id: string; interval_secs: number; keep: number; points: HistoryPoint[] };
 
 export function fmtBytes(n: number): string {
