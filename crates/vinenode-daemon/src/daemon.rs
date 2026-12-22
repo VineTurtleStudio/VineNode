@@ -328,6 +328,28 @@ impl Daemon {
                 );
                 Response::ok(crate::config::schedule_json(&sched))
             }
+            Request::DailyTasks { id } => match self.find(&id) {
+                Some(h) => {
+                    let tasks = h.shared.lock().unwrap().tasks.clone();
+                    Response::ok(json!({"id": id, "tasks": tasks}))
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::SetDailyTasks { id, tasks } => {
+                if self.find(&id).is_none() {
+                    return Response::err(format!("unknown service '{id}'"));
+                }
+                match crate::tasks::set(&self.data_dir, &id, tasks) {
+                    Ok(saved) => {
+                        if let Err(e) = self.ctrl(&id, |r| Ctrl::SetTasks { tasks: saved.clone(), reply: r }).await {
+                            return Response::err(e);
+                        }
+                        audit(&self.data_dir, &id, &format!("daily tasks updated: {} 条", saved.len()));
+                        Response::ok(json!({"id": id, "tasks": saved}))
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
             Request::BackupCreate { id } => match self.cfg_of(&id) {
                 Some(cfg) => {
                     let data_dir = self.data_dir.clone();

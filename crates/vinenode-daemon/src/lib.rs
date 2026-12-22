@@ -9,3 +9,4 @@ pub mod owned;
 pub mod players;
 pub mod protocol;
 pub mod supervisor;
+pub mod tasks;

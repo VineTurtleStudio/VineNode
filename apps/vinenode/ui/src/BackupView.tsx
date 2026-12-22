@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupSchedule, BackupsData, fmtBytes, getRconConfig, RconConfig, rconCall, ServiceStatus, WorldsData } from './api';
+import { api, BackupSchedule, BackupsData, DailyTask, fmtBytes, getRconConfig, RconConfig, rconCall, ServiceStatus, WorldsData } from './api';
+
+const TASK_KINDS: { id: DailyTask['kind']; label: string; hint: string }[] = [
+  { id: 'restart', label: '重启服务', hint: '优雅停止后立即重新启动（连接中的玩家会重连）' },
+  { id: 'backup', label: '备份世界', hint: '按当前保留份数打包并清理旧备份' },
+  { id: 'command', label: '执行命令', hint: '向服务控制台发送一条命令，例如 say 服务器将在 5 分钟后重启' },
+];
 
 type Props = {
   service: ServiceStatus;
@@ -38,6 +44,39 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const [newWorld, setNewWorld] = useState({ name: '', seed: '' });
   const [worldBusy, setWorldBusy] = useState(false);
 
+  // ---- daily tasks ----
+  const [tasks, setTasks] = useState<DailyTask[]>([]);
+  const [taskDraft, setTaskDraft] = useState<DailyTask[]>([]);
+  const [taskErr, setTaskErr] = useState('');
+  const [taskSaving, setTaskSaving] = useState(false);
+  const tasksDirty = JSON.stringify(tasks) !== JSON.stringify(taskDraft);
+
+  const addTask = () => {
+    const used = new Set(taskDraft.map((t) => t.id));
+    let n = 1;
+    while (used.has(`t${n}`)) n++;
+    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', enabled: true, last_fired: null }]);
+  };
+
+  const patchTask = (i: number, patch: Partial<DailyTask>) => {
+    setTaskDraft(taskDraft.map((t, idx) => (idx === i ? { ...t, ...patch } : t)));
+  };
+
+  const saveTasks = async () => {
+    setTaskSaving(true);
+    setTaskErr('');
+    const res = await api.setDailyTasks(service.id, taskDraft);
+    setTaskSaving(false);
+    if (!res.ok || !res.data) {
+      setTaskErr(res.error ?? '保存定时任务失败');
+      return;
+    }
+    const saved = (res.data.tasks ?? []) as DailyTask[];
+    setTasks(saved);
+    setTaskDraft(saved);
+    onNotice(`已保存 ${saved.length} 条每日定时任务，到点自动执行`);
+  };
+
   const load = useCallback(async () => {
     const res = await api.backups(service.id);
     if (res.ok && res.data) {
@@ -58,6 +97,13 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     }
     const w = await api.worlds(service.id);
     if (w.ok && w.data) setWorlds(w.data as WorldsData);
+    const t = await api.dailyTasks(service.id);
+    if (t.ok && t.data) {
+      const list = (t.data.tasks ?? []) as DailyTask[];
+      setTasks(list);
+      setTaskDraft(list);
+      setTaskErr('');
+    }
     setRconCfg(await getRconConfig(service.id));
   }, [service.id]);
 
@@ -289,6 +335,77 @@ export default function BackupView({ service, onNotice, ask }: Props) {
               </button>
             </div>
           </>
+        )}
+      </section>
+
+      <section className="card daily-tasks">
+        <h3>
+          每日定时任务
+          <span className="hint">每天到点自动执行：重启服务 / 备份世界 / 发一条控制台命令</span>
+          <button className="btn small" onClick={addTask} disabled={taskDraft.length >= 20}>
+            ＋ 添加任务
+          </button>
+        </h3>
+        <p className="hint">
+          按本机时间（24 小时制）触发，同一任务每天只触发一次；守护进程需在运行（关闭 VineNode 窗口不影响）。常见用法：凌晨 04:00 重启并顺带备份，或提前 5 分钟用命令提醒在线玩家。
+        </p>
+        {taskErr && <div className="warn-box">{taskErr}</div>}
+        {taskDraft.length === 0 && <div className="empty">还没有定时任务。</div>}
+        {taskDraft.length > 0 && (
+          <div className="task-list">
+            {taskDraft.map((t, i) => {
+              const kind = TASK_KINDS.find((k) => k.id === t.kind);
+              return (
+                <div className="task-row" key={t.id}>
+                  <label className="chk" title="是否启用">
+                    <input type="checkbox" checked={t.enabled} onChange={(e) => patchTask(i, { enabled: e.target.checked })} />
+                  </label>
+                  <input
+                    className="txt task-time"
+                    type="time"
+                    value={t.time}
+                    onChange={(e) => patchTask(i, { time: e.target.value })}
+                  />
+                  <select
+                    className="txt task-kind"
+                    value={t.kind}
+                    onChange={(e) => patchTask(i, { kind: e.target.value as DailyTask['kind'] })}
+                  >
+                    {TASK_KINDS.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.label}
+                      </option>
+                    ))}
+                  </select>
+                  {t.kind === 'command' ? (
+                    <input
+                      className="txt task-cmd"
+                      placeholder="控制台命令，例如 say 5 分钟后重启"
+                      value={t.command}
+                      onChange={(e) => patchTask(i, { command: e.target.value })}
+                    />
+                  ) : (
+                    <span className="task-desc hint">{kind?.hint}</span>
+                  )}
+                  <button className="btn small danger" onClick={() => setTaskDraft(taskDraft.filter((_, idx) => idx !== i))}>
+                    移除
+                  </button>
+                  {t.last_fired && <span className="task-fired hint">上次触发 {t.last_fired}</span>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {taskDraft.length > 0 && (
+          <div className="card-foot">
+            {tasksDirty && <span className="dirty">定时任务有修改</span>}
+            <button className="btn" disabled={!tasksDirty || taskSaving} onClick={() => setTaskDraft(tasks)}>
+              放弃
+            </button>
+            <button className="btn primary" disabled={!tasksDirty || taskSaving} onClick={() => void saveTasks()}>
+              {taskSaving ? '保存中…' : '保存定时任务'}
+            </button>
+          </div>
         )}
       </section>
 

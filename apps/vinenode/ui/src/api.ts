@@ -204,6 +204,8 @@ export const api = {
   setSettings: (id: string, patch: { xms?: string; xmx?: string; policy?: string; autostart?: boolean; java?: string }) =>
     vn({ cmd: 'set-service-settings', id, ...patch }),
   backups: (id: string) => vn({ cmd: 'backups', id }),
+  dailyTasks: (id: string) => vn({ cmd: 'daily-tasks', id }),
+  setDailyTasks: (id: string, tasks: DailyTask[]) => vn({ cmd: 'set-daily-tasks', id, tasks }),
   addons: (id: string) => vn({ cmd: 'addons', id }),
   addonToggle: (id: string, file: string) => vn({ cmd: 'addon-toggle', id, file }),
   addonDelete: (id: string, file: string) => vn({ cmd: 'addon-delete', id, file }),
@@ -385,6 +387,14 @@ export type ModrinthHit = {
   author: string;
 };
 export type AddonSearchData = { loader: string; kind: string; mc_version: string | null; hits: ModrinthHit[] };
+export type DailyTask = {
+  id: string;
+  kind: 'restart' | 'backup' | 'command';
+  time: string;
+  command: string;
+  enabled: boolean;
+  last_fired?: string | null;
+};
 export type WorldItem = { name: string; is_main: boolean; bytes: number; modified: string | null };
 export type WorldsData = { workdir: string; main: string; items: WorldItem[] };
 export type AddonUpdateItem = { file: string; project_id: string; version: string; latest_file: string };

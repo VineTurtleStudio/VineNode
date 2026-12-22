@@ -33,6 +33,8 @@ pub enum Ctrl {
     Shutdown(Reply),
     /// Replace the scheduled-backup settings held in shared state.
     SetBackup { schedule: BackupSchedule, reply: Reply },
+    /// Replace the daily-task list held in shared state.
+    SetTasks { tasks: Vec<crate::tasks::DailyTask>, reply: Reply },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,8 @@ pub struct ServiceShared {
     pub log_path: PathBuf,
     /// 定时自动备份设置（与 data/services/<id>/backup.json 对应）
     pub backup: BackupSchedule,
+    /// 每日定时任务（与 data/services/<id>/tasks.json 对应）
+    pub tasks: Vec<crate::tasks::DailyTask>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +162,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         seq: 0,
         log_path,
         backup: config_mod::load_schedule(data_dir, &cfg.id),
+        tasks: crate::tasks::load(data_dir, &cfg.id),
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -692,6 +697,10 @@ async fn run_service(
                         shared.lock().unwrap().backup = schedule;
                         let _ = reply.send(Ok(()));
                     }
+                    Some(Ctrl::SetTasks { tasks, reply }) => {
+                        shared.lock().unwrap().tasks = tasks;
+                        let _ = reply.send(Ok(()));
+                    }
                     Some(Ctrl::Shutdown(reply)) => {
                         restart_at = None;
                         pending_restart = false;
@@ -849,6 +858,65 @@ async fn run_service(
                     }
                 }
                 let now_inst = Instant::now();
+                // 每日定时任务：到点执行，同一任务同一天只触发一次
+                {
+                    let now_local = Local::now();
+                    let hm = now_local.format("%H:%M").to_string();
+                    let today = now_local.format("%Y-%m-%d").to_string();
+                    let due: Vec<crate::tasks::DailyTask> = {
+                        let s = shared.lock().unwrap();
+                        s.tasks
+                            .iter()
+                            .filter(|t| t.enabled && t.time == hm && t.last_fired.as_deref() != Some(today.as_str()))
+                            .cloned()
+                            .collect()
+                    };
+                    for t in due {
+                        {
+                            let mut s = shared.lock().unwrap();
+                            if let Some(x) = s.tasks.iter_mut().find(|x| x.id == t.id) {
+                                x.last_fired = Some(today.clone());
+                            }
+                            let snap = s.tasks.clone();
+                            drop(s);
+                            let _ = crate::tasks::save(&data_dir, &cfg.id, &snap);
+                        }
+                        match t.kind.as_str() {
+                            "backup" => {
+                                next_backup = Some(Instant::now());
+                                push_line(&shared, 3, &format!("--- 定时任务 {}：开始备份世界 ---", t.time), false);
+                                audit(&data_dir, &cfg.id, &format!("daily task backup {} fired", t.time));
+                            }
+                            "command" => {
+                                if child.is_some() {
+                                    let _ = write_stdin(&mut stdin, &t.command).await;
+                                    push_line(&shared, 3, &format!("> {}  （定时任务 {}）", t.command, t.time), false);
+                                    audit(&data_dir, &cfg.id, &format!("daily task command {} fired: {}", t.time, t.command));
+                                } else {
+                                    push_line(&shared, 3, &format!("--- 定时任务 {}：服务未运行，跳过命令 {} ---", t.time, t.command), false);
+                                }
+                            }
+                            "restart" => {
+                                if child.is_some() && restart_at.is_none() {
+                                    pending_restart = true;
+                                    stopping = true;
+                                    stop_deadline = Some(Instant::now() + Duration::from_secs(cfg.control.stop_timeout_secs));
+                                    if let Some(stop_line) = cfg.stop_line() {
+                                        shared.lock().unwrap().status = "stopping".into();
+                                        let _ = write_stdin(&mut stdin, &stop_line).await;
+                                    } else if let Some(c) = child.as_mut() {
+                                        let _ = c.kill().await;
+                                    }
+                                    push_line(&shared, 3, &format!("--- 定时任务 {}：定时重启服务 ---", t.time), false);
+                                    audit(&data_dir, &cfg.id, &format!("daily task restart {} fired", t.time));
+                                } else {
+                                    push_line(&shared, 3, &format!("--- 定时任务 {}：服务当前未运行，跳过重启 ---", t.time), false);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // 定时备份到点：在后台线程打包世界，完成后按保留份数清理旧备份
                 if let Some(nb) = next_backup {
                     if now_inst >= nb {

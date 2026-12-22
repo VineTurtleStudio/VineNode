@@ -58,6 +58,9 @@ pub enum Request {
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },
+    /// Daily scheduled tasks (daily restart / backup / console command) stored in tasks.json.
+    DailyTasks { id: String },
+    SetDailyTasks { id: String, tasks: Vec<crate::tasks::DailyTask> },
     /// Minecraft plugins / mods: list, enable/disable, delete, Modrinth search and install.
     Addons { id: String },
     AddonToggle { id: String, file: String },

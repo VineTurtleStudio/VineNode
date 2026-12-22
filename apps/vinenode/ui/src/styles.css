@@ -2294,3 +2294,16 @@ input[type='checkbox'] {
 .bell-btn { border: 1px solid rgba(255, 255, 255, 0.1); background: rgba(255, 255, 255, 0.04); color: #8b95a7; border-radius: 8px; padding: 4px 8px; font-size: 14px; line-height: 1; cursor: pointer; }
 .bell-btn.on { color: #ffd166; border-color: rgba(255, 209, 102, 0.35); background: rgba(255, 209, 102, 0.08); }
 .bell-btn:hover { border-color: rgba(255, 255, 255, 0.25); }
+
+/* ---- 0.2.9: daily tasks ---- */
+.task-list { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 4px; }
+.task-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 10px; background: rgba(255, 255, 255, 0.03); }
+.task-row .task-time { width: 118px; }
+.task-row .task-kind { width: 130px; }
+.task-row .task-cmd { flex: 1; min-width: 220px; }
+.task-row .task-desc { flex: 1; min-width: 200px; }
+.task-row .task-fired { font-size: 12px; width: 100%; padding-left: 26px; }
+.task-row input.txt,
+.task-row select.txt { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; font-size: 13px; padding: 6px 8px; outline: none; }
+.task-row input.txt:focus,
+.task-row select.txt:focus { border-color: rgba(52, 211, 153, 0.55); }
