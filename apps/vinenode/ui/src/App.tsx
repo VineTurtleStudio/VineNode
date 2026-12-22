@@ -6,11 +6,12 @@ import BackupView from './BackupView';
 import CreateView from './CreateView';
 import LogsView from './LogsView';
 import NetworkView from './NetworkView';
+import NotifyView from './NotifyView';
 import PlayersView from './PlayersView';
 import AddonsView from './AddonsView';
 
 type Tab = 'terminal' | 'players' | 'addons' | 'config' | 'backup';
-type View = 'service' | 'logs' | 'create' | 'network';
+type View = 'service' | 'logs' | 'create' | 'network' | 'notify';
 
 type Dialog = {
   title: string;
@@ -292,6 +293,9 @@ export default function App() {
           <button className={`topnav-btn ${view === 'network' ? 'active' : ''}`} onClick={() => setView('network')}>
             网络
           </button>
+          <button className={`topnav-btn ${view === 'notify' ? 'active' : ''}`} onClick={() => setView('notify')}>
+            通知
+          </button>
           <button className={`topnav-btn ${view === 'create' ? 'active' : ''}`} onClick={() => setView('create')}>
             ＋ 新建服务
           </button>
@@ -398,6 +402,11 @@ export default function App() {
           {view === 'network' && (
             <section className="page-wrap">
               <NetworkView onNotice={toast} />
+            </section>
+          )}
+          {view === 'notify' && (
+            <section className="page-wrap">
+              <NotifyView onNotice={toast} />
             </section>
           )}
           {view === 'service' && !selected && (

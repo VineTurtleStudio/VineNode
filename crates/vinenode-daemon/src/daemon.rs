@@ -792,6 +792,36 @@ impl Daemon {
                     Err(e) => Response::err(format!("ddns sync failed: {e}")),
                 }
             }
+            Request::NotifyConfig => Response::ok(crate::notify::config_json(&self.data_dir)),
+            Request::SetNotifyConfig { patch } => match crate::notify::apply_patch(&self.data_dir, &patch) {
+                Ok(cfg) => {
+                    audit(&self.data_dir, "notify", &format!("notify settings updated: enabled={} kind={} players={}", cfg.enabled, cfg.webhook_kind, cfg.notify_players));
+                    Response::ok(serde_json::to_value(cfg).unwrap_or(json!({})))
+                }
+                Err(e) => Response::err(e),
+            },
+            Request::NotifyTest { text } => {
+                let data_dir = self.data_dir.clone();
+                let msg = text.unwrap_or_default();
+                match tokio::task::spawn_blocking(move || {
+                    let mut cfg = crate::notify::load(&data_dir);
+                    if cfg.webhook_url.trim().is_empty() {
+                        return Err("请先填写并保存 Webhook 地址".to_string());
+                    }
+                    cfg.enabled = true;
+                    let body = if msg.trim().is_empty() { "这是一条测试通知：看到这条消息说明推送配置成功。".to_string() } else { msg };
+                    crate::notify::send_sync(&cfg, &format!("【VineNode】测试通知\n{body}"))
+                })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        audit(&self.data_dir, "notify", "test notification sent");
+                        Response::ok(json!({"sent": true}))
+                    }
+                    Ok(Err(e)) => Response::err(format!("发送失败：{e}")),
+                    Err(e) => Response::err(format!("发送失败：{e}")),
+                }
+            }
             Request::Shutdown => {
                 let list: Vec<ServiceHandle> = self.services.lock().unwrap().clone();
                 let mut waits = Vec::new();

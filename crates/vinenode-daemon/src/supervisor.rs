@@ -671,6 +671,30 @@ fn parse_player_event(text: &str) -> Option<(&'static str, String)> {
     Some((kind, name.to_string()))
 }
 
+/// 记录一条玩家进出服事件（写共享状态、vined.log、audit.log，并按需推 Webhook）。
+fn record_player_event(shared: &Shared, data_dir: &Path, service_id: &str, line: &str) {
+    let Some((kind, name)) = parse_player_event(line) else { return };
+    {
+        let mut s = shared.lock().unwrap();
+        s.event_seq += 1;
+        let seq = s.event_seq;
+        s.player_events.push(PlayerEvent { seq, ts: Local::now().timestamp(), kind: kind.to_string(), name: name.clone() });
+        if s.player_events.len() > 50 {
+            let excess = s.player_events.len() - 50;
+            s.player_events.drain(0..excess);
+        }
+    }
+    log_daemon(data_dir, &format!("{service_id}: player {kind} {name}"));
+    audit(data_dir, service_id, &format!("player {kind}: {name}"));
+    let service_name = shared.lock().unwrap().cfg.name.clone();
+    crate::notify::player_event(data_dir, &service_name, &name, kind == "join");
+}
+
+/// 事件推送到 Webhook（没开通知就什么也不做）。
+fn notify_event(data_dir: &Path, title: &str, body: &str) {
+    crate::notify::event(data_dir, title, body);
+}
+
 /// 倒计时公告的时间点：开始时一次，然后 5 分钟 / 3 分钟 / 2 分钟 / 1 分钟 / 30 秒 ... 最后每秒。
 fn countdown_marks(total: u64) -> Vec<u64> {
     let mut v = vec![total];
@@ -715,6 +739,8 @@ async fn run_service(
     let mut last_tps_probe: Option<Instant> = None;
     let mut low_tps_streak: u32 = 0;
     let mut high_mspt_streak: u32 = 0;
+    // 外部认领的 MC 进程：跟踪工作目录 logs\latest.log 的读取位置
+    let mut ext_log: Option<(PathBuf, u64)> = None;
 
     loop {
         // refresh from shared state so settings changes (Xmx, restart policy, autostart) apply without restarting vined
@@ -979,20 +1005,7 @@ async fn run_service(
                             start_deadline = None;
                         }
                         if cfg.kind == vinenode_core::ServiceKind::McJava {
-                            if let Some((kind, name)) = parse_player_event(&l.text) {
-                                {
-                                    let mut s = shared.lock().unwrap();
-                                    s.event_seq += 1;
-                                    let seq = s.event_seq;
-                                    s.player_events.push(PlayerEvent { seq, ts: Local::now().timestamp(), kind: kind.to_string(), name: name.clone() });
-                                    if s.player_events.len() > 50 {
-                                        let excess = s.player_events.len() - 50;
-                                        s.player_events.drain(0..excess);
-                                    }
-                                }
-                                log_daemon(&data_dir, &format!("{}: player {kind} {name}", cfg.id));
-                                audit(&data_dir, &cfg.id, &format!("player {kind}: {name}"));
-                            }
+                            record_player_event(&shared, &data_dir, &cfg.id, &l.text);
                         }
                     }
                     None => { line_rx = None; }
@@ -1039,6 +1052,11 @@ async fn run_service(
                 // seq is bumped by push_line; append the marker through it
                 push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
                 log_daemon(&data_dir, &format!("{}: exited code={exit_code:?} kind={kind} uptime={uptime}s", cfg.id));
+                if kind == "oom" || kind == "crash" {
+                    let why = if kind == "oom" { "内存不足（OutOfMemoryError）".to_string() } else { format!("异常退出（exit code {exit_code:?}）") };
+                    let hint = shared.lock().unwrap().last_exit.as_ref().and_then(|e| e.hint.clone()).unwrap_or_default();
+                    notify_event(&data_dir, &format!("{} 已停止", cfg.name), &format!("{why}，退出前已运行 {uptime} 秒。{}", if hint.is_empty() { String::new() } else { format!("\n{hint}") }));
+                }
                 spawned_at = None;
                 running_since = None;
 
@@ -1078,6 +1096,7 @@ async fn run_service(
                         if s.failures > max_failures {
                             s.status = "crashed".into();
                             log_daemon(&data_dir, &format!("{}: circuit breaker tripped after {} failures", cfg.id, s.failures));
+                            notify_event(&data_dir, &format!("{} 已熔断", cfg.name), &format!("连续失败 {} 次（上限 {}），已停止自动重启，请打开 VineNode 查看日志。", s.failures, max_failures));
                         } else {
                             let list = if backoff.is_empty() { vec![5] } else { backoff };
                             let delay = list[((s.failures - 1) as usize).min(list.len() - 1)];
@@ -1109,6 +1128,7 @@ async fn run_service(
                         };
                         push_line(&shared, 3, &format!("--- external process pid {pid} exited, uptime={uptime}s ---"), false);
                         log_daemon(&data_dir, &format!("{}: adopted pid {pid} exited after {uptime}s", cfg.id));
+                        notify_event(&data_dir, &format!("{} 已退出", cfg.name), &format!("外部进程 pid {pid} 退出，退出前已运行 {uptime} 秒。"));
                         // 被认领的进程退出后不再是「外部进程」：按自动重启策略接手，从下一次启动起就是正常托管的进程
                         if auto && policy != RestartPolicy::Never && restart_at.is_none() {
                             shared.lock().unwrap().status = "backoff".into();
@@ -1118,6 +1138,52 @@ async fn run_service(
                             shared.lock().unwrap().status = "stopped".into();
                         }
                     }
+                }
+                // 外部认领的 MC 进程：vined 拿不到它的 stdout，改为跟踪工作目录 logs\latest.log 获取实时输出
+                if adopted_pid.is_some() && cfg.kind == vinenode_core::ServiceKind::McJava {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let log_path = PathBuf::from(&cfg.workdir).join("logs").join("latest.log");
+                    match ext_log.as_mut() {
+                        Some((path, off)) => {
+                            if let Ok(meta) = std::fs::metadata(&*path) {
+                                let len = meta.len();
+                                if len < *off {
+                                    *off = 0;
+                                }
+                                if len > *off {
+                                    if let Ok(mut f) = std::fs::File::open(&*path) {
+                                        if f.seek(SeekFrom::Start(*off)).is_ok() {
+                                            let mut buf = Vec::new();
+                                            if f.take(len - *off).read_to_end(&mut buf).is_ok() {
+                                                let text = String::from_utf8_lossy(&buf);
+                                                if let Some(last_nl) = text.rfind('\n') {
+                                                    let complete = text[..last_nl].to_string();
+                                                    *off += (last_nl + 1) as u64;
+                                                    for line in complete.lines() {
+                                                        let line = line.trim_end_matches('\r');
+                                                        if line.trim().is_empty() {
+                                                            continue;
+                                                        }
+                                                        push_line(&shared, 1, line, true);
+                                                        record_player_event(&shared, &data_dir, &cfg.id, line);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if log_path.is_file() {
+                                let off = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                                ext_log = Some((log_path.clone(), off));
+                                push_line(&shared, 3, &format!("--- 已认领外部 MC 进程：终端改为只读跟踪 {} ---", log_path.display()), false);
+                            }
+                        }
+                    }
+                } else if adopted_pid.is_none() {
+                    ext_log = None;
                 }
                 let now_inst = Instant::now();
                 // 每日定时任务：到点执行，同一任务同一天只触发一次
@@ -1194,6 +1260,7 @@ async fn run_service(
                                             Err(e) => {
                                                 push_line(&shared, 3, &format!("--- 重启前备份失败：{e}（仍按计划重启）---"), false);
                                                 log_daemon(&data_dir, &format!("{}: pre-restart backup failed: {e}", cfg.id));
+                                notify_event(&data_dir, &format!("{} 重启前备份失败", cfg.name), &format!("{e}（仍按计划重启）"));
                                             }
                                         }
                                     }
@@ -1261,6 +1328,7 @@ async fn run_service(
                             Err(e) => {
                                 push_line(&shared, 3, &format!("--- 定时备份失败：{e} ---"), false);
                                 log_daemon(&data_dir, &format!("{}: scheduled backup failed: {e}", cfg.id));
+                                notify_event(&data_dir, &format!("{} 定时备份失败", cfg.name), &format!("{e}"));
                             }
                         }
                         next_backup = Some(Instant::now() + Duration::from_secs(sched.interval_hours.max(1) * 3600));
@@ -1369,6 +1437,7 @@ async fn run_service(
                                                 );
                                                 log_daemon(&data_dir, &format!("{}: low tps 1m={:.1} for 3 samples", cfg.id, t.0));
                                                 audit(&data_dir, &cfg.id, &format!("low tps warning: 1m={:.1} 5m={:.1} 15m={:.1}", t.0, t.1, t.2));
+                                                notify_event(&data_dir, &format!("{} 主线程卡顿", cfg.name), &format!("最近 1 分钟 TPS 只有 {:.1}（连续 3 次采样低于 12），留意实体 / 红石 / 插件。", t.0));
                                             }
                                         } else {
                                             low_tps_streak = 0;
@@ -1393,6 +1462,7 @@ async fn run_service(
                                                 );
                                                 log_daemon(&data_dir, &format!("{}: high mspt {:.1}ms for 3 samples", cfg.id, m));
                                                 audit(&data_dir, &cfg.id, &format!("high mspt warning: avg={:.1}ms", m));
+                                                notify_event(&data_dir, &format!("{} 主线程负载偏高", cfg.name), &format!("平均 MSPT {:.1} ms（连续 3 次采样超过 50 ms），留意实体 / 红石 / 区块加载。", m));
                                             }
                                         } else {
                                             high_mspt_streak = 0;
@@ -1435,6 +1505,7 @@ async fn run_service(
                                     push_line(&shared, 3, &format!("--- 服务疑似卡死：端口 {port} 已连续 {dead_for} 秒无法连接，结束进程并按重启策略处理 ---"), false);
                                     log_daemon(&data_dir, &format!("{}: unresponsive on port {port} for {dead_for}s, treating as hung", cfg.id));
                                     audit(&data_dir, &cfg.id, &format!("hang detected: port {port} unreachable {dead_for}s, terminating"));
+                                    notify_event(&data_dir, &format!("{} 疑似卡死", cfg.name), &format!("端口 {port} 已连续 {dead_for} 秒无法连接，已结束进程并按重启策略处理。"));
                                     if let Some(c) = child.as_mut() {
                                         let _ = c.kill().await;
                                     }

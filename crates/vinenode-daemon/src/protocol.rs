@@ -128,6 +128,11 @@ pub enum Request {
     NetworkStatus,
     NetworkApplyDns,
     DdnsSync,
+    /// Offline push notification (webhook) settings stored in notify.toml.
+    NotifyConfig,
+    SetNotifyConfig { patch: Value },
+    /// Send a test message to the configured webhook (blocking, returns ok / error).
+    NotifyTest { #[serde(default)] text: Option<String> },
     /// Adopt a process that is already running outside VineNode (old daemon / watchdog / started by hand).
     /// The daemon only watches it (status / memory / logs); its stdio is not reattach-able.
     AdoptService { id: String, pid: u32 },

@@ -250,6 +250,9 @@ export const api = {
   networkApplyDns: () => vn({ cmd: 'network-apply-dns' }),
   daemonInfo: () => vn({ cmd: 'daemon-info' }),
   ddnsSync: () => vn({ cmd: 'ddns-sync' }),
+  notifyConfig: () => vn({ cmd: 'notify-config' }),
+  setNotifyConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-notify-config', patch }),
+  notifyTest: (text?: string) => vn({ cmd: 'notify-test', text }),
   adoptService: (id: string, pid: number) => vn({ cmd: 'adopt-service', id, pid }),
   releaseAdopt: (id: string) => vn({ cmd: 'release-adopt', id }),
 };
@@ -289,6 +292,8 @@ export type BuilderJob = {
   finished_at: string | null;
   service_id: string | null;
 };
+
+export type NotifyConfig = { enabled: boolean; webhook_url: string; webhook_kind: string; notify_players: boolean };
 
 export type NetworkConfig = {
   domain: string;
