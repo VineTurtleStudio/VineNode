@@ -12,6 +12,7 @@
 - **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
 - **M4 已落地**：`网络` 页 —— 玩家连接地址卡片（一键复制）、Cloudflare zone 与 DNS 记录表（可筛选）、SRV 记录与期望值比对、樱花穿透三段探测（frpc 进程 / 隧道远端节点可达 / 本地端口监听）、DDNS 公网 IP 对比与手动同步（更新或新建 A 记录，仅在点击时执行）、主域名 HTTP 可达性；下方可折叠编辑 `data\network.toml`（首次启动自动从旧 `ddns\config.json` 导入 Zone ID 与 Token，密钥只留在本机）
 - **M5 已落地**：动态增删服务（`register_service` / `remove-service`，移除只删定义、保留非空备份）、`＋ 新建服务` 向导 —— Minecraft 从零安装（原版 / Paper / Fabric / Arclight，版本清单 900+ 版本按正式版/快照筛选，加载器可用性实时查询，Java 运行时探测与 Temurin 镜像下载，EULA、`server.properties`、`service.toml` 全自动生成，安装后可直接启动）、登记已有 VineChat / FileBridge 目录、登记任意自定义进程；进度条 + 步骤 + 实时日志，任务在后台运行；`VineNode.exe` 启动时若 `vined` 未运行会自动拉起同目录的 `vined.exe daemon`
+- **0.2.11 已落地**：登录自启全面切换到 VineNode —— `vined daemon` 增加单实例保护（管道已有守护应答就直接提示并退出 0，避免计划任务和手动启动撞车时重复加载服务）；生产注册计划任务 `VineNode-Daemon`（登录 +10s 运行 `vined.exe daemon`），`mc` / `vinechat` / `filebridge` 的 `autostart` 置为 `true`；旧看门狗任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 禁用，启动目录快捷方式移入 `retired\`；樱花启动器改由独立计划任务 `SakuraFrp-Launcher`（登录 +20s）拉起。升级生产守护时验证了「外部进程认领」在守护退出/重启间无缝衔接：`vined shutdown` 不动被认领的进程，新守护启动后凭 `owned.json` 自动重新认领
 - **0.2.10 已落地**：认领在跑的外部进程 —— 服务显示「已停止」但端口被占用时，提示条里会列出占用方并多出「认领该进程」按钮；确认后守护核对 PID 是否真是该端口的监听者、写 `owned.json` 并立即切入「外部进程」状态（状态 / 内存 / 运行时长 / 日志，运行时长按进程真实创建时间算，不重启、不断线），也能「解除认领」而不结束进程；被认领的进程一旦退出，就按「自动重启」策略由 VineNode 以正常方式拉起并完全接管。协议新增 `adopt-service { id, pid }`、`release-adopt { id }`，CLI 新增 `vined adopt <id> [pid]`（不给 PID 就按服务配置的端口找监听者）与 `vined release <id>`。另外 `vined daemon` 在终端里直接运行时会自动以 DETACHED 方式转到后台，关掉终端不再把守护一起带走（想留在前台看输出加 `--foreground`）
 - **0.2.9 已落地**：每日定时任务 —— 备份页新增「每日定时任务」卡片，可按本机 24 小时制时间添加最多 20 条任务：重启服务（优雅停服后立即拉起）、备份世界（复用定时备份并按保留份数清理旧备份）、发一条控制台命令（如到点广播提醒）；每条可单独启用/停用，同一任务每天只触发一次，触发时间记在 `services\<id>\tasks.json` 的 `last_fired`，改时间或改类型会重新计；服务未运行时到点跳过并在日志里留一行提示。守护常驻执行，关掉 VineNode 窗口不影响
 - **0.2.8 已落地**：网络页 SRV 卡片新增「一键写入 / 修正 SRV 记录」——按网络设置里的目标主机与端口在 Cloudflare 新建或 PATCH 该 SRV 记录，已一致时按钮置灰并提示，设置里有未保存修改时要求先保存；桌面通知（Windows Toast，无需额外插件）——服务运行中异常退出 / 内存不足 / 熔断、或 vined 连接断开与恢复时弹系统通知，顶栏铃铛可随时开关（偏好存在本机）；顶栏连接标识显示守护版本（如 v0.2.8），悬停可看 vined PID、运行时长、在线服务数与数据目录，新增 `daemon-info` 协议
@@ -24,11 +25,12 @@
 - **M6 部分回退（0.2.1）**：release 双 exe 已绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，但**生产自启仍由旧机制负责**：登录自启任务 `VineNode-Daemon` 已注销，三个服务的 `[autostart] enabled` 全部改为 `false`。原因是那几台服务是长期在跑的，VineNode 目前只作为本机测试控制台，避免和旧守护抢同一个端口、把在跑的服务打断
 - **未做**：PTY/ConPTY 彩色终端（终端输出为管道纯文本）
 
-## 与旧守护的关系（重要）
+## 本机自启与旧看门狗（重要）
 
-- 本机生产用的自启与保活仍在旧机制上：计划任务 `GrapeLeaf-MC-Watchdog`（`wscript` → `MinecraftServer\scripts\watchdog-start.vbs`）、`VineTurtle-FileBridge`（`wscript` → `FileBridge\start-hidden.vbs`），外加启动目录里的 `GrapeLeaf-MC-Watchdog.lnk` 兜底。这三个都已恢复，没有注销。
-- VineNode **不再**在登录时启动（`VineNode-Daemon` 已注销），服务定义里的 `enabled = false`，所以手动打开 `VineNode.exe` 也不会把已经在跑的服务再拉一遍。
-- 想由 VineNode 接管某个服务时，先停掉旧守护对应的启动方式，再把 `service.toml` 的 `enabled` 改成 `true`；两套东西同时开只会抢端口。
+- 从 0.2.11 起，生产由 VineNode 自己负责登录自启：计划任务 `VineNode-Daemon`（登录后延迟 10 秒，运行 `Tools\VineNode\vined.exe daemon`），`mc` / `vinechat` / `filebridge` 三个服务的 `service.toml` 里 `[autostart] enabled = true`，守护启动后按顺序把它们拉起来托管（有 stdin、可优雅停止、崩溃按策略自动重启）。`vined daemon` 自带单实例保护：守护已在运行时再被拉起会直接退出 0，不会重复加载服务。
+- 旧看门狗已停用并留档：计划任务 `GrapeLeaf-MC-Watchdog`、`VineTurtle-FileBridge` 已禁用，启动目录的 `GrapeLeaf-MC-Watchdog.lnk` 已移走，定义备份在 `Tools\VineNode\retired\`。不要再同时启用，否则会和 VineNode 抢端口。
+- 旧看门狗顺带拉起的樱花启动器单独由计划任务 `SakuraFrp-Launcher`（登录后延迟 20 秒）负责，保证 frpc 隧道随登录恢复。
+- 若某天需要临时停掉托管：在服务页点「停止并挂起」（或把 `service.toml` 的 `autostart` 关掉），避免重启后被再次拉起。
 
 ## 目录
 

@@ -8,6 +8,11 @@ use vinenode_daemon::supervisor::ServiceStatus;
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_daemon = matches!(args.first().map(|s| s.as_str()), None | Some("daemon") | Some("run"));
+    // 已经有守护在监听管道：直接退出，别重复加载服务定义（计划任务和手动启动撞在一起时常见）
+    if is_daemon && ipc::call(&Request::Status).await.is_ok() {
+        println!("[vined] 守护进程已经在运行（{}）", vinenode_daemon::protocol::pipe_name());
+        return;
+    }
     // 在终端里直接敲 `vined daemon` 时默认转到后台运行：不然关掉终端就会把守护一起带走。
     // 想留在前台看输出加 --foreground；GUI 自动拉起时同样会转到后台（无窗口）。
     if is_daemon && !args.iter().any(|a| a == "--foreground") && detach_self() {
