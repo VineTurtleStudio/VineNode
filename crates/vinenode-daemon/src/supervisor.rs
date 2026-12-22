@@ -77,6 +77,19 @@ pub struct ServiceShared {
     pub tasks: Vec<crate::tasks::DailyTask>,
     /// 最近一次 RCON `tps` 采样：(1 分钟, 5 分钟, 15 分钟)
     pub tps: Option<(f64, f64, f64)>,
+    /// 最近 1 小时的资源采样（每 10 秒一个点）
+    pub history: Vec<HistoryPoint>,
+}
+
+/// 趋势曲线的一个采样点
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HistoryPoint {
+    /// unix 秒
+    pub ts: i64,
+    /// 工作集内存字节数
+    pub mem_bytes: Option<u64>,
+    /// 1 分钟 TPS（仅 MC + RCON）
+    pub tps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +187,7 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         backup: config_mod::load_schedule(data_dir, &cfg.id),
         tasks: crate::tasks::load(data_dir, &cfg.id),
         tps: None,
+        history: Vec::new(),
     }));
     // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
     let opath = owned::owned_path(data_dir, &cfg.id);
@@ -606,6 +620,8 @@ async fn run_service(
     let mut dead_since: Option<Instant> = None;
     // 带公告的定时重启：(重启时刻, 还没播报的倒计时秒数)
     let mut planned_restart: Option<(Instant, Vec<u64>)> = None;
+    // 趋势采样：上次记录资源点的时间
+    let mut last_hist: Option<Instant> = None;
     // TPS 采样（MC + 开启 RCON）：上次采样时间、连续低 TPS 次数
     let mut last_tps_probe: Option<Instant> = None;
     let mut low_tps_streak: u32 = 0;
@@ -912,7 +928,7 @@ async fn run_service(
                 { let mut s = shared.lock().unwrap();
                   s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: exit_code, uptime_secs: uptime, kind: kind.into(), diag_file: diag.clone(), hint });
                   s.started_at = None;
-                  s.tps = None;
+                  s.tps = None; s.history.clear();
                 }
                 // seq is bumped by push_line; append the marker through it
                 push_line(&shared, 3, &format!("--- process exited: code={exit_code:?}, kind={kind}, uptime={uptime}s ---"), false);
@@ -981,7 +997,7 @@ async fn run_service(
                             s.pid = None;
                             s.started_at = None;
                             s.failures = 0;
-                            s.tps = None;
+                            s.tps = None; s.history.clear();
                             s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None, hint: None });
                             (uptime, s.auto_restart, cfg.restart.policy)
                         };
@@ -1184,6 +1200,27 @@ async fn run_service(
                             }
                             push_line(&shared, 3, "--- 定时重启：倒计时结束，开始重启服务 ---", false);
                             audit(&data_dir, &cfg.id, "scheduled restart: countdown finished");
+                        }
+                    }
+                }
+                // 趋势采样：每 10 秒记一个内存 / TPS 点，保留最近 1 小时（360 点）
+                {
+                    let due = last_hist.map(|t| now_inst.duration_since(t) >= Duration::from_secs(10)).unwrap_or(true);
+                    if due {
+                        let (pid_opt, status) = {
+                            let s = shared.lock().unwrap();
+                            (s.pid, s.status.clone())
+                        };
+                        if status != "stopped" && status != "crashed" && pid_opt.is_some() {
+                            last_hist = Some(now_inst);
+                            let mem = pid_opt.and_then(crate::metrics::rss_bytes);
+                            let mut s = shared.lock().unwrap();
+                            let tps1 = s.tps.map(|t| t.0);
+                            s.history.push(HistoryPoint { ts: Local::now().timestamp(), mem_bytes: mem, tps: tps1 });
+                            if s.history.len() > 360 {
+                                let excess = s.history.len() - 360;
+                                s.history.drain(0..excess);
+                            }
                         }
                     }
                 }

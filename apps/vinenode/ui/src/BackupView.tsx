@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, BackupResult, BackupSchedule, BackupsData, DailyTask, fmtBytes, getRconConfig, RconConfig, ServiceStatus, WorldsData } from './api';
+import { api, BackupResult, BackupSchedule, BackupsData, BackupVerify, DailyTask, fmtBytes, getRconConfig, LeftoversData, OffsiteData, RconConfig, ServiceStatus, WorldsData } from './api';
 
 const TASK_KINDS: { id: DailyTask['kind']; label: string; hint: string }[] = [
   { id: 'restart', label: '重启服务', hint: '优雅停止后重新启动（连接中的玩家会重连）；可提前在游戏内倒计时公告' },
@@ -43,6 +43,12 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const [worlds, setWorlds] = useState<WorldsData | null>(null);
   const [newWorld, setNewWorld] = useState({ name: '', seed: '' });
   const [worldBusy, setWorldBusy] = useState(false);
+  const [verifyMap, setVerifyMap] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [verifyBusy, setVerifyBusy] = useState('');
+  const [offsite, setOffsite] = useState<OffsiteData | null>(null);
+  const [offsiteBusy, setOffsiteBusy] = useState('');
+  const [leftovers, setLeftovers] = useState<LeftoversData | null>(null);
+  const [leftBusy, setLeftBusy] = useState(false);
 
   // ---- daily tasks ----
   const [tasks, setTasks] = useState<DailyTask[]>([]);
@@ -107,6 +113,10 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     }
     const w = await api.worlds(service.id);
     if (w.ok && w.data) setWorlds(w.data as WorldsData);
+    const o = await api.offsiteList(service.id);
+    if (o.ok && o.data) setOffsite(o.data as OffsiteData);
+    const lo = await api.leftovers(service.id);
+    if (lo.ok && lo.data) setLeftovers(lo.data as LeftoversData);
     const t = await api.dailyTasks(service.id);
     if (t.ok && t.data) {
       const list = (t.data.tasks ?? []) as DailyTask[];
@@ -252,6 +262,64 @@ export default function BackupView({ service, onNotice, ask }: Props) {
         const ws = ((res.data.worlds as string[] | undefined) ?? []).join(' / ');
         const cs = (res.data.configs as string[] | undefined) ?? [];
         onNotice(`已从 ${file} 恢复${ws ? `：${ws}` : ''}${cs.length > 0 ? `，并还原 ${cs.length} 个配置` : ''}${prev.length > 0 ? `；旧文件留底在 ${prev.length} 个 *.before-restore-* 中` : ''}`);
+        await load();
+      },
+    });
+
+  const verify = async (file: string) => {
+    setVerifyBusy(file);
+    const res = await api.verifyBackup(service.id, file);
+    setVerifyBusy('');
+    if (!res.ok || !res.data) {
+      setVerifyMap({ ...verifyMap, [file]: { ok: false, text: res.error ?? '校验失败' } });
+      return;
+    }
+    const v = res.data as BackupVerify;
+    if (v.ok) {
+      const worlds = (v.worlds ?? []).join(' + ');
+      const cfgs = (v.configs ?? []).length;
+      setVerifyMap({
+        ...verifyMap,
+        [file]: {
+          ok: true,
+          text: `通过 · ${v.files} 个文件${v.uncompressed_bytes ? `，解开约 ${fmtBytes(v.uncompressed_bytes)}` : ''}${worlds ? ` · ${worlds}${cfgs > 0 ? ` + ${cfgs} 个配置` : ''}` : ' · 旧版备份（无清单）'}`,
+        },
+      });
+    } else {
+      setVerifyMap({ ...verifyMap, [file]: { ok: false, text: `有问题：${(v.problems ?? []).join('；')}` } });
+    }
+  };
+
+  const importOffsite = async (file: string) => {
+    setOffsiteBusy(file);
+    const res = await api.offsiteImport(service.id, file);
+    setOffsiteBusy('');
+    if (!res.ok) {
+      onNotice(res.error ?? '导入异地备份失败');
+      return;
+    }
+    onNotice(`已把异地副本 ${file} 导入本机备份列表，确认无误后可在列表里恢复`);
+    await load();
+  };
+
+  const askCleanLeftovers = (names: string[], label: string, bytes: number) =>
+    ask({
+      title: names.length === 1 ? `删除留底 ${names[0]}？` : `清理 ${names.length} 项留底？`,
+      body: `${label}是之前恢复或重置世界时自动留下的旧目录/旧配置副本，删除后无法找回（大小约 ${fmtBytes(bytes)}），当前正在使用的世界不受影响。`,
+      confirmLabel: names.length === 1 ? '删除留底' : '全部清理',
+      danger: true,
+      onConfirm: async () => {
+        setLeftBusy(true);
+        const res = await api.leftoverClean(service.id, names);
+        setLeftBusy(false);
+        if (!res.ok) {
+          onNotice(res.error ?? '清理留底失败');
+          return;
+        }
+        const removed = ((res.data?.removed as string[] | undefined) ?? []).length;
+        const freed = (res.data?.freed_bytes as number | undefined) ?? 0;
+        const failed = (res.data?.failed as string[] | undefined) ?? [];
+        onNotice(`已删除 ${removed} 项留底，释放 ${fmtBytes(freed)}${failed.length > 0 ? `；有 ${failed.length} 项没删掉：${failed.join('；')}` : ''}`);
         await load();
       },
     });
@@ -498,16 +566,29 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                 <th>备份文件</th>
                 <th>大小</th>
                 <th>时间</th>
-                <th style={{ width: 160 }}>操作</th>
+                <th style={{ width: 200 }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {data.items.map((b) => (
                 <tr key={b.file}>
-                  <td className="mono">{b.file}</td>
+                  <td className="mono">
+                    {b.file}
+                    {verifyMap[b.file] && (
+                      <div className={`verify-res ${verifyMap[b.file].ok ? 'ok' : 'bad'}`}>{verifyMap[b.file].text}</div>
+                    )}
+                  </td>
                   <td>{fmtBytes(b.bytes)}</td>
                   <td>{b.modified ? new Date(b.modified).toLocaleString() : '—'}</td>
                   <td>
+                    <button
+                      className="btn small"
+                      disabled={verifyBusy === b.file}
+                      title="逐个解压核对 CRC，并检查清单里列出的世界和配置是否都在包里（只读，不改文件）"
+                      onClick={() => void verify(b.file)}
+                    >
+                      {verifyBusy === b.file ? '校验中…' : '校验'}
+                    </button>
                     <button
                       className="btn small"
                       disabled={service.status === 'running'}
@@ -524,6 +605,48 @@ export default function BackupView({ service, onNotice, ask }: Props) {
               ))}
             </tbody>
           </table>
+        )}
+        {offsite && offsite.dir && (
+          <div className="sub-block">
+            <h4>
+              异地副本 <span className="hint path">{offsite.dir}</span>
+            </h4>
+            <p className="hint">
+              异地目录里现有的世界备份。「导入」会先校验这个 zip，再复制回本机备份列表，之后照常点「恢复」（需先停服）。
+            </p>
+            {offsite.items.length === 0 && <div className="empty">异地目录里还没有 world-*.zip 备份。</div>}
+            {offsite.items.length > 0 && (
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>备份文件</th>
+                    <th>大小</th>
+                    <th>时间</th>
+                    <th style={{ width: 120 }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {offsite.items.map((b) => (
+                    <tr key={b.file}>
+                      <td className="mono">{b.file}</td>
+                      <td>{fmtBytes(b.bytes)}</td>
+                      <td>{b.modified ? new Date(b.modified).toLocaleString() : '—'}</td>
+                      <td>
+                        <button
+                          className="btn small"
+                          disabled={offsiteBusy === b.file || !!data?.items.some((x) => x.file === b.file)}
+                          title={data?.items.some((x) => x.file === b.file) ? '本机备份列表里已经有这一份' : '校验后复制回本机备份列表'}
+                          onClick={() => void importOffsite(b.file)}
+                        >
+                          {offsiteBusy === b.file ? '导入中…' : data?.items.some((x) => x.file === b.file) ? '已在本机' : '导入'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         )}
       </section>
 
@@ -607,6 +730,54 @@ export default function BackupView({ service, onNotice, ask }: Props) {
               ))}
             </tbody>
           </table>
+        )}
+        {leftovers && leftovers.items.length > 0 && (
+          <div className="sub-block">
+            <h4>
+              旧留底 <span className="hint">共 {leftovers.items.length} 项，占 {fmtBytes(leftovers.total_bytes)}</span>
+            </h4>
+            <p className="hint">
+              恢复备份或重置世界时，原来的世界目录和配置会自动改名留底（<span className="mono">*.before-restore-*</span>、<span className="mono">*.reset-*</span>），确认不需要回退后可以在这里删掉腾出空间。
+            </p>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>留底名称</th>
+                  <th style={{ width: 110 }}>大小</th>
+                  <th style={{ width: 150 }}>最后修改</th>
+                  <th style={{ width: 100 }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {leftovers.items.map((it) => (
+                  <tr key={it.name}>
+                    <td className="mono">{it.name}</td>
+                    <td>{fmtBytes(it.bytes)}</td>
+                    <td>{it.modified ? new Date(it.modified).toLocaleString() : '—'}</td>
+                    <td>
+                      <button
+                        className="btn small danger"
+                        disabled={leftBusy}
+                        onClick={() => askCleanLeftovers([it.name], `「${it.name}」`, it.bytes)}
+                      >
+                        删除
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="card-foot">
+              <span className="hint">全选删除会一次清掉上面列出的所有留底</span>
+              <button
+                className="btn danger"
+                disabled={leftBusy}
+                onClick={() => askCleanLeftovers(leftovers.items.map((x) => x.name), '这些留底', leftovers.total_bytes)}
+              >
+                {leftBusy ? '清理中…' : '全部清理'}
+              </button>
+            </div>
+          </div>
         )}
       </section>
     </div>

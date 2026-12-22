@@ -227,6 +227,12 @@ export const api = {
   createBackup: (id: string) => vn({ cmd: 'backup-create', id }),
   restoreBackup: (id: string, file: string) => vn({ cmd: 'backup-restore', id, file }),
   deleteBackup: (id: string, file: string) => vn({ cmd: 'backup-delete', id, file }),
+  verifyBackup: (id: string, file: string) => vn({ cmd: 'backup-verify', id, file }),
+  offsiteList: (id: string) => vn({ cmd: 'offsite-list', id }),
+  offsiteImport: (id: string, file: string) => vn({ cmd: 'offsite-import', id, file }),
+  leftovers: (id: string) => vn({ cmd: 'leftovers', id }),
+  leftoverClean: (id: string, names: string[]) => vn({ cmd: 'leftover-clean', id, names }),
+  history: (id: string) => vn({ cmd: 'history', id }),
   removeService: (id: string) => vn({ cmd: 'remove-service', id }),
   envProbe: () => vn({ cmd: 'env-probe' }),
   mcVersions: () => vn({ cmd: 'mc-versions' }),
@@ -422,6 +428,12 @@ export type AddonUpdatesData = { loader: string; kind: string; mc_version: strin
 
 export type BackupItem = { file: string; bytes: number; modified: string | null };
 export type BackupsData = { dir: string; items: BackupItem[] };
+export type BackupVerify = { file: string; ok: boolean; problems: string[]; files: number; uncompressed_bytes?: number; meta?: boolean; worlds?: string[]; configs?: string[] };
+export type OffsiteData = { dir: string | null; items: BackupItem[] };
+export type LeftoverItem = { name: string; is_dir: boolean; bytes: number; modified: string | null };
+export type LeftoversData = { workdir: string; items: LeftoverItem[]; total_bytes: number };
+export type HistoryPoint = { ts: number; mem_bytes: number | null; tps: number | null };
+export type HistoryData = { id: string; interval_secs: number; keep: number; points: HistoryPoint[] };
 
 export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;

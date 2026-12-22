@@ -405,6 +405,52 @@ impl Daemon {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e),
             },
+            Request::BackupVerify { id, file } => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::config::verify_backup(&data_dir, &id, &file)).await {
+                    Ok(Ok(v)) => Response::ok(v),
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
+            Request::OffsiteList { id } => match self.cfg_of(&id) {
+                Some(_) => Response::ok(crate::config::list_offsite(&self.data_dir, &id)),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::OffsiteImport { id, file } => {
+                let data_dir = self.data_dir.clone();
+                let sid = id.clone();
+                match tokio::task::spawn_blocking(move || crate::config::import_offsite(&data_dir, &sid, &file)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, &id, &format!("offsite backup imported: {}", v["file"].as_str().unwrap_or("")));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                }
+            }
+            Request::Leftovers { id } => match self.cfg_of(&id) {
+                Some(cfg) => Response::ok(crate::config::list_leftovers(&cfg)),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::LeftoverClean { id, names } => match self.cfg_of(&id) {
+                Some(cfg) => match tokio::task::spawn_blocking(move || crate::config::clean_leftovers(&cfg, &names)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, &id, &format!("leftovers cleaned: {} 项，释放 {} 字节", v["removed"].as_array().map(|a| a.len()).unwrap_or(0), v["freed_bytes"]));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("task failed: {e}")),
+                },
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::History { id } => match self.find(&id) {
+                Some(h) => {
+                    let pts = h.shared.lock().unwrap().history.clone();
+                    Response::ok(json!({"id": id, "interval_secs": 10, "keep": 360, "points": pts}))
+                }
+                None => Response::err(format!("unknown service '{id}'")),
+            },
             Request::Addons { id } => match self.cfg_of(&id) {
                 Some(cfg) => {
                     if cfg.kind != vinenode_core::ServiceKind::McJava {

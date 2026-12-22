@@ -66,6 +66,17 @@ pub enum Request {
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },
+    /// 校验备份 zip 的完整性（逐条解压核对 CRC，检查 _vine/meta.json 列出的世界/配置是否齐全）
+    BackupVerify { id: String, file: String },
+    /// 列出异地副本目录里的 world-*.zip
+    OffsiteList { id: String },
+    /// 把异地副本目录里的某个 zip 复制回本机备份列表（先校验再复制）
+    OffsiteImport { id: String, file: String },
+    /// 工作目录里的旧留底（*.before-restore-*、*.reset-*）
+    Leftovers { id: String },
+    LeftoverClean { id: String, names: Vec<String> },
+    /// 最近 1 小时的内存 / TPS 采样点
+    History { id: String },
     /// Daily scheduled tasks (daily restart / backup / console command) stored in tasks.json.
     DailyTasks { id: String },
     SetDailyTasks { id: String, tasks: Vec<crate::tasks::DailyTask> },

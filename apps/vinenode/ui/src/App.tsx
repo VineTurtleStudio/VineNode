@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, DaemonInfo, desktopNotify, fmtBytes, fmtUptime, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
+import { api, DaemonInfo, desktopNotify, fmtBytes, fmtUptime, HistoryData, HistoryPoint, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
@@ -416,6 +416,7 @@ export default function App() {
                     />
                   )}
                 </div>
+                <TrendStrip service={selected} />
                 {selected.kind === 'mc-java' && ping?.ok && (ping.version || ping.description) && (
                   <div className="svc-ping-line">
                     {ping.version && <span className="chip on">{ping.version}</span>}
@@ -583,6 +584,71 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+/** 最近 1 小时资源趋势：内存（所有服务）+ TPS（MC 且开启 RCON 时才有数据） */
+function TrendStrip({ service }: { service: ServiceStatus }) {
+  const [hist, setHist] = useState<HistoryPoint[]>([]);
+  const refresh = useCallback(async () => {
+    const res = await api.history(service.id);
+    if (res.ok && res.data) setHist(((res.data as HistoryData).points ?? []) as HistoryPoint[]);
+  }, [service.id]);
+  useEffect(() => {
+    setHist([]);
+    void refresh();
+    const t = window.setInterval(() => void refresh(), 10000);
+    return () => window.clearInterval(t);
+  }, [refresh]);
+
+  const memPts = hist.filter((p) => p.mem_bytes != null).map((p) => p.mem_bytes as number);
+  const tpsPts = hist.filter((p) => p.tps != null).map((p) => p.tps as number);
+  const hasTps = service.kind === 'mc-java' && tpsPts.length > 0;
+  if (memPts.length < 2 && tpsPts.length < 2) return null;
+  const memLast = memPts.length > 0 ? memPts[memPts.length - 1] : null;
+  const tpsLast = tpsPts.length > 0 ? tpsPts[tpsPts.length - 1] : null;
+  return (
+    <div className="trend-strip">
+      {memPts.length >= 2 && (
+        <div className="trend-card">
+          <div className="trend-head">
+            <span className="stat-label">内存趋势 · 最近 {(memPts.length * 10 / 60).toFixed(0) || 1} 分钟</span>
+            <span className="trend-now">{memLast != null ? fmtBytes(memLast) : '—'}</span>
+          </div>
+          <Sparkline values={memPts} stroke="#60a5fa" fill="rgba(96, 165, 250, 0.16)" />
+        </div>
+      )}
+      {hasTps && (
+        <div className="trend-card">
+          <div className="trend-head">
+            <span className="stat-label">TPS 趋势 · 最近 {(tpsPts.length * 10 / 60).toFixed(0) || 1} 分钟</span>
+            <span className="trend-now">{tpsLast != null ? tpsLast.toFixed(1) : '—'}</span>
+          </div>
+          <Sparkline values={tpsPts} stroke="#34d399" fill="rgba(52, 211, 153, 0.16)" min={Math.min(10, Math.min(...tpsPts))} max={20} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Sparkline({ values, stroke, fill, min, max }: { values: number[]; stroke: string; fill: string; min?: number; max?: number }) {
+  const W = 300;
+  const H = 46;
+  const lo = min ?? Math.min(...values);
+  const hi = max ?? Math.max(...values);
+  const span = hi - lo || 1;
+  const pts = values.map((v, i) => {
+    const x = values.length > 1 ? (i / (values.length - 1)) * W : 0;
+    const y = H - 3 - ((v - lo) / span) * (H - 6);
+    return [x, Math.max(2, Math.min(H - 2, y))] as const;
+  });
+  const line = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const area = `0,${H} ${line} ${W},${H}`;
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+      <polygon points={area} fill={fill} />
+      <polyline points={line} fill="none" stroke={stroke} strokeWidth={1.6} vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
   );
 }
 

@@ -909,3 +909,216 @@ pub fn create_world(cfg: &ServiceConfig, name: &str, seed: Option<&str>) -> Resu
     let res = write_props(cfg, &changes)?;
     Ok(json!({ "level_name": n, "seed": seed_clean, "applied": res["applied"], "note": "下次启动服务端时会生成新世界" }))
 }
+
+// ---------- backup verify / offsite list / leftovers ----------
+
+/// 逐条解压核对 CRC 并检查 _vine/meta.json 列出的世界与配置是否都在包里。
+fn verify_zip_file(path: &Path, file: &str) -> Value {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return json!({"file": file, "ok": false, "problems": [format!("打开失败：{e}")], "files": 0}),
+    };
+    let mut zip = match zip::ZipArchive::new(f) {
+        Ok(z) => z,
+        Err(e) => return json!({"file": file, "ok": false, "problems": [format!("不是有效的 zip：{e}")], "files": 0}),
+    };
+    let mut problems: Vec<String> = Vec::new();
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut uncompressed: u64 = 0;
+    for i in 0..zip.len() {
+        match zip.by_index(i) {
+            Ok(mut e) => {
+                let n = e.name().to_string();
+                if n.contains("..") || n.starts_with('/') || n.contains(':') {
+                    problems.push(format!("可疑路径：{n}"));
+                }
+                names.insert(n.clone());
+                uncompressed += e.size();
+                let mut sink = std::io::sink();
+                if let Err(err) = std::io::copy(&mut e, &mut sink) {
+                    problems.push(format!("{n}：数据损坏（{err}）"));
+                }
+            }
+            Err(e) => problems.push(format!("第 {} 个条目读不出来：{e}", i + 1)),
+        }
+        if problems.len() >= 5 {
+            break;
+        }
+    }
+    let mut meta_ok = false;
+    let mut worlds: Vec<String> = Vec::new();
+    let mut configs: Vec<String> = Vec::new();
+    if names.contains("_vine/meta.json") {
+        if let Ok(mut e) = zip.by_name("_vine/meta.json") {
+            let mut s = String::new();
+            if std::io::Read::read_to_string(&mut e, &mut s).is_ok() {
+                if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                    meta_ok = true;
+                    worlds = v["worlds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    configs = v["configs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                }
+            }
+        }
+        if !meta_ok {
+            problems.push("清单 _vine/meta.json 解析失败".into());
+        }
+    }
+    for w in &worlds {
+        let prefix = format!("{w}/");
+        if !names.iter().any(|n| n.starts_with(&prefix)) {
+            problems.push(format!("清单里的世界 {w} 在包里找不到"));
+        }
+    }
+    for c in &configs {
+        if !names.contains(&format!("_vine/configs/{c}")) {
+            problems.push(format!("清单里的配置文件 {c} 在包里找不到"));
+        }
+    }
+    if !meta_ok && !names.iter().any(|n| n.starts_with("world/")) {
+        problems.push("包里既没有清单也没有 world/ 目录".into());
+    }
+    json!({
+        "file": file,
+        "ok": problems.is_empty(),
+        "problems": problems,
+        "files": names.len(),
+        "uncompressed_bytes": uncompressed,
+        "meta": meta_ok,
+        "worlds": worlds,
+        "configs": configs,
+    })
+}
+
+pub fn verify_backup(data_dir: &Path, id: &str, file: &str) -> Result<Value, String> {
+    if !safe_name(file) || !file.ends_with(".zip") {
+        return Err("备份文件名不合法".into());
+    }
+    let path = backup_dir(data_dir, id).join(file);
+    if !path.is_file() {
+        return Err(format!("备份不存在：{file}"));
+    }
+    Ok(verify_zip_file(&path, file))
+}
+
+/// 列出异地副本目录里的世界备份（只认 world-*.zip）。
+pub fn list_offsite(data_dir: &Path, id: &str) -> Value {
+    let sched = load_schedule(data_dir, id);
+    let dir = sched.offsite_dir.trim().to_string();
+    if dir.is_empty() {
+        return json!({"dir": null, "items": []});
+    }
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.extension().and_then(|x| x.to_str()) != Some("zip") || !name.starts_with("world-") {
+                continue;
+            }
+            let md = e.metadata().ok();
+            items.push(json!({
+                "file": name,
+                "bytes": md.as_ref().map(|m| m.len()).unwrap_or(0),
+                "modified": md.and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339()),
+            }));
+        }
+    }
+    items.sort_by(|a, b| b["file"].as_str().cmp(&a["file"].as_str()));
+    json!({"dir": dir, "items": items})
+}
+
+/// 把异地目录里的某个备份复制回本机备份列表（先校验，坏包不收）。
+pub fn import_offsite(data_dir: &Path, id: &str, file: &str) -> Result<Value, String> {
+    if !safe_name(file) || !file.ends_with(".zip") || !file.starts_with("world-") {
+        return Err("文件名不合法".into());
+    }
+    let sched = load_schedule(data_dir, id);
+    let dir = sched.offsite_dir.trim();
+    if dir.is_empty() {
+        return Err("还没有设置异地副本目录".into());
+    }
+    let src = PathBuf::from(dir).join(file);
+    if !src.is_file() {
+        return Err(format!("异地目录里没有 {file}"));
+    }
+    let check = verify_zip_file(&src, file);
+    if check["ok"].as_bool() != Some(true) {
+        let msg = check["problems"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("；")).unwrap_or_default();
+        return Err(format!("异地备份校验没通过：{msg}"));
+    }
+    let dst_dir = backup_dir(data_dir, id);
+    std::fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+    let dst = dst_dir.join(file);
+    if dst.exists() {
+        return Err(format!("本机备份列表里已经有 {file}"));
+    }
+    let part = dst_dir.join(format!("{file}.part"));
+    std::fs::copy(&src, &part).map_err(|e| format!("复制失败：{e}"))?;
+    std::fs::rename(&part, &dst).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("复制失败：{e}")
+    })?;
+    let bytes = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({"file": file, "bytes": bytes, "from": dir}))
+}
+
+fn is_leftover_name(n: &str) -> bool {
+    n.contains(".before-restore-") || n.contains(".reset-")
+}
+
+/// 工作目录顶层里恢复/重置世界时留下的旧目录和旧配置（<名>.before-restore-<时间>、<名>.reset-<时间>）。
+pub fn list_leftovers(cfg: &ServiceConfig) -> Value {
+    let workdir = Path::new(&cfg.workdir);
+    let mut items: Vec<Value> = Vec::new();
+    let mut total: u64 = 0;
+    if let Ok(rd) = std::fs::read_dir(workdir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !is_leftover_name(&name) {
+                continue;
+            }
+            let p = e.path();
+            let md = e.metadata().ok();
+            let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = if is_dir { tree_size(&p) } else { md.as_ref().map(|m| m.len()).unwrap_or(0) };
+            total += size;
+            items.push(json!({
+                "name": name,
+                "is_dir": is_dir,
+                "bytes": size,
+                "modified": md.and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339()),
+            }));
+        }
+    }
+    items.sort_by(|a, b| b["name"].as_str().cmp(&a["name"].as_str()));
+    json!({"workdir": cfg.workdir, "items": items, "total_bytes": total})
+}
+
+/// 删除指定的旧留底（只允许工作目录顶层的、名字带留底标记的条目）。
+pub fn clean_leftovers(cfg: &ServiceConfig, names: &[String]) -> Result<Value, String> {
+    let workdir = Path::new(&cfg.workdir);
+    let mut removed: Vec<String> = Vec::new();
+    let mut freed: u64 = 0;
+    let mut failed: Vec<String> = Vec::new();
+    for name in names {
+        if name.contains('/') || name.contains('\\') || name.contains("..") || !is_leftover_name(name) {
+            failed.push(format!("{name}：不是留底条目，已跳过"));
+            continue;
+        }
+        let p = workdir.join(name);
+        let md = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let size = if md.is_dir() { tree_size(&p) } else { md.len() };
+        let res = if md.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        match res {
+            Ok(_) => {
+                freed += size;
+                removed.push(name.clone());
+            }
+            Err(e) => failed.push(format!("{name}：{e}")),
+        }
+    }
+    Ok(json!({"removed": removed, "freed_bytes": freed, "failed": failed}))
+}
