@@ -41,6 +41,17 @@ export async function portBusy(port: number): Promise<boolean> {
   }
 }
 
+export type PortOwner = { pid: number; name: string };
+
+/** 端口监听者（PID + 进程名），拿不到返回 null。只做提示用。 */
+export async function portOwner(port: number): Promise<PortOwner | null> {
+  try {
+    return await invoke<PortOwner | null>('port_owner', { port });
+  } catch {
+    return null;
+  }
+}
+
 export const api = {
   status: () => vn({ cmd: 'status' }),
   start: (id: string) => vn({ cmd: 'start', id }),
@@ -223,6 +234,7 @@ export const STATUS_LABEL: Record<string, string> = {
   backoff: '等待重启',
   crashed: '已熔断',
   stopped: '已停止',
+  external: '外部进程',
 };
 
 export function fmtUptime(secs: number | null | undefined): string {  if (secs == null) return '—';

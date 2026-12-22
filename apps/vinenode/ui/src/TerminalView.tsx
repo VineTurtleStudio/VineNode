@@ -8,6 +8,8 @@ type Props = {
   serviceId: string;
   kind: string;
   running: boolean;
+  /** 认领到的外部进程：能看日志，但没法写 stdin */
+  external?: boolean;
   onNotice: (msg: string) => void;
 };
 
@@ -30,7 +32,7 @@ function paint(text: string): string {
   return text;
 }
 
-export default function TerminalView({ serviceId, kind, running, onNotice }: Props) {
+export default function TerminalView({ serviceId, kind, running, external, onNotice }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<string[]>([]);
@@ -155,7 +157,7 @@ export default function TerminalView({ serviceId, kind, running, onNotice }: Pro
             <button
               key={q.line}
               className="chip"
-              title={running ? q.hint : '服务未运行，启动后可用'}
+              title={running ? q.hint : external ? '外部进程无法发送指令' : '服务未运行，启动后可用'}
               disabled={!running}
               onClick={() => void sendLine(q.line)}
             >
@@ -170,7 +172,13 @@ export default function TerminalView({ serviceId, kind, running, onNotice }: Pro
         <input
           ref={inputRef}
           value={input}
-          placeholder={running ? '输入命令后回车，发送到服务 stdin（↑/↓ 翻历史）' : '服务未运行，启动后可发送命令'}
+          placeholder={
+            running
+              ? '输入命令后回车，发送到服务 stdin（↑/↓ 翻历史）'
+              : external
+                ? '外部进程：只能查看输出，无法发送命令'
+                : '服务未运行，启动后可发送命令'
+          }
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKeyDown}
           spellCheck={false}

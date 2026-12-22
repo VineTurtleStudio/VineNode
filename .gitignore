@@ -5,3 +5,4 @@
 apps/vinenode/ui/dist/
 apps/vinenode/gen/
 .DS_Store
+test-instance/

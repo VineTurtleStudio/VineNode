@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vinenode_core::{RestartPolicy, ServiceConfig, ServiceKind};
 
+use crate::owned::{self, Owned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -149,10 +150,50 @@ pub fn spawn_service(cfg: ServiceConfig, data_dir: &Path) -> ServiceHandle {
         seq: 0,
         log_path,
     }));
+    // 上一次守护（异常）退出时留下的根进程还活着？认领为「外部进程」
+    let opath = owned::owned_path(data_dir, &cfg.id);
+    let adopted_pid = match owned::live_owned(&opath) {
+        Some(o) => {
+            {
+                let mut s = shared.lock().unwrap();
+                s.pid = Some(o.pid);
+                s.status = "external".into();
+                s.started_at = chrono::DateTime::parse_from_rfc3339(&o.started_at)
+                    .ok()
+                    .map(|t| t.with_timezone(&Local))
+                    .or_else(|| Some(Local::now()));
+                preload_ring(&mut s);
+            }
+            log_daemon(data_dir, &format!("{}: adopted pid {} (left running by a previous daemon)", cfg.id, o.pid));
+            Some(o.pid)
+        }
+        None => {
+            if opath.exists() {
+                owned::remove(&opath);
+            }
+            None
+        }
+    };
     let worker = shared.clone();
     let data = data_dir.to_path_buf();
-    tokio::spawn(async move { run_service(cfg, rx, worker, data).await });
+    tokio::spawn(async move { run_service(cfg, rx, worker, data, adopted_pid).await });
     ServiceHandle { tx, shared }
+}
+
+/// 认领外部进程时，从日志文件尾部恢复最近输出到环形缓冲（去掉落盘时加的 `[时间] ` 前缀）。
+fn preload_ring(s: &mut ServiceShared) {
+    let Ok(text) = std::fs::read_to_string(&s.log_path) else { return };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(RING_CAP);
+    for raw in &lines[start..] {
+        let text = if raw.starts_with('[') {
+            raw.find("] ").map(|i| &raw[i + 2..]).unwrap_or(raw)
+        } else {
+            raw
+        };
+        s.seq += 1;
+        s.ring.push_back(LogLine { seq: s.seq, text: text.to_string() });
+    }
 }
 
 struct OutLine {
@@ -331,6 +372,7 @@ async fn launch(
     stdin: &mut Option<ChildStdin>,
     line_rx: &mut Option<mpsc::Receiver<OutLine>>,
     shared: &Shared,
+    data_dir: &Path,
 ) -> Result<u32, String> {
     // 端口已经被占着就不再起第二个实例：旧守护脚本、手工启动的进程都很可能正占着这个端口，
     // 盲目拉起只会让两个实例抢同一个端口，把本来能用的服务拖下水。
@@ -396,6 +438,10 @@ async fn launch(
             s.status = "running".into();
         }
     }
+    // 记下根进程（pid + 创建时间）：守护异常退出后重启时凭它认领还活着的子进程
+    if let Some(o) = Owned::capture(pid, &cfg.name, &Local::now().to_rfc3339()) {
+        o.save(&owned::owned_path(data_dir, &cfg.id));
+    }
     Ok(pid)
 }
 
@@ -423,6 +469,7 @@ async fn run_service(
     mut rx: mpsc::Receiver<Ctrl>,
     shared: Shared,
     data_dir: PathBuf,
+    mut adopted_pid: Option<u32>,
 ) {
     let mut child: Option<Child> = None;
     let mut stdin: Option<ChildStdin> = None;
@@ -455,13 +502,17 @@ async fn run_service(
                     Some(Ctrl::Start(reply)) => {
                         if child.is_some() {
                             let _ = reply.send(Err("already running".into()));
+                        } else if let Some(pid) = adopted_pid {
+                            let _ = reply.send(Err(format!(
+                                "外部进程 pid {pid} 还在运行（上一次守护遗留的），不能重复启动；已不再需要就先「强制结束」，然后再启动"
+                            )));
                         } else {
                             restart_at = None;
                             stopping = false;
                             pending_restart = false;
                             stop_deadline = None;
                             { let mut s = shared.lock().unwrap(); s.failures = 0; s.last_exit = None; }
-                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared, &data_dir).await {
                                 Ok(pid) => {
                                     spawned_at = Some(Instant::now());
                                     running_since = None;
@@ -495,6 +546,18 @@ async fn run_service(
                                 }
                             }
                             let _ = reply.send(Ok(()));
+                        } else if let Some(pid) = adopted_pid {
+                            if force {
+                                let res = crate::metrics::terminate(pid);
+                                if let Err(e) = &res {
+                                    log_daemon(&data_dir, &format!("{}: {e}", cfg.id));
+                                }
+                                let _ = reply.send(res);
+                            } else {
+                                let _ = reply.send(Err(format!(
+                                    "pid {pid} 是外部进程（上一次守护遗留），没有输入管道，发不了停止命令；只能「强制结束」"
+                                )));
+                            }
                         } else {
                             restart_at = None;
                             { let mut s = shared.lock().unwrap(); s.status = "stopped".into(); s.failures = 0; }
@@ -514,9 +577,11 @@ async fn run_service(
                                 let _ = c.kill().await;
                             }
                             let _ = reply.send(Ok(()));
+                        } else if let Some(pid) = adopted_pid {
+                            let _ = reply.send(Err(format!("外部进程 pid {pid} 无法重启，请先强制结束它再启动")));
                         } else {
                             stopping = false;
-                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                            match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared, &data_dir).await {
                                 Ok(_) => {
                                     spawned_at = Some(Instant::now());
                                     running_since = None;
@@ -528,12 +593,19 @@ async fn run_service(
                         }
                     }
                     Some(Ctrl::Send { line, reply }) => {
-                        let res = write_stdin(&mut stdin, &line).await;
-                        if res.is_ok() {
-                            audit(&data_dir, &cfg.id, &line);
-                            push_line(&shared, 3, &format!("> {line}"), false);
+                        if stdin.is_none() && adopted_pid.is_some() {
+                            let pid = adopted_pid.unwrap_or(0);
+                            let _ = reply.send(Err(format!(
+                                "pid {pid} 是外部进程，没法向它的 stdin 写命令；要控制请先「强制结束」再正常启动"
+                            )));
+                        } else {
+                            let res = write_stdin(&mut stdin, &line).await;
+                            if res.is_ok() {
+                                audit(&data_dir, &cfg.id, &line);
+                                push_line(&shared, 3, &format!("> {line}"), false);
+                            }
+                            let _ = reply.send(res);
                         }
-                        let _ = reply.send(res);
                     }
                     Some(Ctrl::SetAuto { enabled, reply }) => {
                         let mut s = shared.lock().unwrap();
@@ -557,6 +629,10 @@ async fn run_service(
                             } else {
                                 let _ = c.kill().await;
                             }
+                        } else if adopted_pid.is_some() {
+                            // 外部进程不是本次守护拉起的，关守护时不动它；owned.json 留着，下次启动还能认领
+                            let _ = reply.send(Ok(()));
+                            break;
                         } else {
                             { let mut s = shared.lock().unwrap(); s.status = "stopped".into(); }
                             let _ = reply.send(Ok(()));
@@ -604,6 +680,7 @@ async fn run_service(
                     }
                 }
                 let last_pid = { shared.lock().unwrap().pid.take() };
+                owned::remove(&owned::owned_path(&data_dir, &cfg.id));
                 let ring_oom = { shared.lock().unwrap().ring.iter().rev().take(200).any(|l| l.text.contains("OutOfMemoryError")) };
                 let kind = if was_stopping { "requested" }
                     else if ring_oom { "oom" }
@@ -622,7 +699,7 @@ async fn run_service(
 
                 if want_restart {
                     { let mut s = shared.lock().unwrap(); s.failures = 0; }
-                    match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                    match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared, &data_dir).await {
                         Ok(pid) => {
                             spawned_at = Some(Instant::now());
                             start_deadline = Some(Instant::now() + Duration::from_secs(cfg.health.startup_timeout_secs));
@@ -670,6 +747,25 @@ async fn run_service(
             }
 
             _ = timer => {
+                // 认领的外部进程只能轮询它是否还在
+                if let Some(pid) = adopted_pid {
+                    if !crate::metrics::is_alive(pid) {
+                        adopted_pid = None;
+                        owned::remove(&owned::owned_path(&data_dir, &cfg.id));
+                        let uptime = {
+                            let mut s = shared.lock().unwrap();
+                            let uptime = s.started_at.map(|t| (Local::now() - t).num_seconds().max(0) as u64).unwrap_or(0);
+                            s.pid = None;
+                            s.started_at = None;
+                            s.status = "stopped".into();
+                            s.failures = 0;
+                            s.last_exit = Some(ExitInfo { at: Local::now().to_rfc3339(), code: None, uptime_secs: uptime, kind: "external-exit".into(), diag_file: None });
+                            uptime
+                        };
+                        push_line(&shared, 3, &format!("--- external process pid {pid} exited, uptime={uptime}s ---"), false);
+                        log_daemon(&data_dir, &format!("{}: adopted pid {pid} exited after {uptime}s", cfg.id));
+                    }
+                }
                 let now_inst = Instant::now();
                 if let Some(sd) = stop_deadline {
                     if now_inst >= sd {
@@ -683,7 +779,7 @@ async fn run_service(
                 if let Some(rd) = restart_at {
                     if now_inst >= rd {
                         restart_at = None;
-                        match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared).await {
+                        match launch(&cfg, &mut child, &mut stdin, &mut line_rx, &shared, &data_dir).await {
                             Ok(pid) => {
                                 spawned_at = Some(Instant::now());
                                 running_since = None;

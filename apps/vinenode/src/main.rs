@@ -84,6 +84,55 @@ async fn port_busy(port: u16) -> bool {
     .unwrap_or(false)
 }
 
+#[derive(serde::Serialize)]
+struct PortOwner {
+    pid: u32,
+    name: String,
+}
+
+/// 找出 127.0.0.1:<port> 上的监听进程（netstat 拿 PID，tasklist 拿映像名）。
+/// 只用于界面提示，不参与任何服务控制。
+#[tauri::command]
+async fn port_owner(port: u16) -> Option<PortOwner> {
+    tauri::async_runtime::spawn_blocking(move || find_port_owner(port)).await.unwrap_or(None)
+}
+
+fn find_port_owner(port: u16) -> Option<PortOwner> {
+    let net = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "TCP"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&net.stdout);
+    let suffix = format!(":{port}");
+    let mut pid: Option<u32> = None;
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Proto  Local Address  Foreign Address  State  PID
+        if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[1].ends_with(&suffix) && cols[3].eq_ignore_ascii_case("LISTENING") {
+            if let Ok(p) = cols[4].parse::<u32>() {
+                pid = Some(p);
+                break;
+            }
+        }
+    }
+    let pid = pid?;
+    let tl = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&tl.stdout);
+    let name = t
+        .lines()
+        .next()
+        .and_then(|l| l.split("\",\"").next())
+        .map(|s| s.trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains("No tasks"))
+        .unwrap_or_else(|| "未知进程".into());
+    Some(PortOwner { pid, name })
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -105,7 +154,7 @@ fn portable_webview_profile() -> PathBuf {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![vn, port_busy])
+        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner])
         .setup(|app| {
             // If the daemon isn't already running, start it alongside the console.
             tauri::async_runtime::spawn(async move {

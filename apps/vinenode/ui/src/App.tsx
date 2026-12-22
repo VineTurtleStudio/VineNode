@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, fmtBytes, fmtUptime, portBusy, ServiceStatus, STATUS_LABEL } from './api';
+import { api, fmtBytes, fmtUptime, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
@@ -28,6 +28,7 @@ export default function App() {
   const [notice, setNotice] = useState<string>('');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [portInUse, setPortInUse] = useState<boolean>(false);
+  const [portHolder, setPortHolder] = useState<PortOwner | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const toast = useCallback((msg: string) => {
@@ -72,15 +73,18 @@ export default function App() {
   useEffect(() => {
     if (selId == null || selPid != null || selPort == null) {
       setPortInUse(false);
+      setPortHolder(null);
       return;
     }
     let alive = true;
     const probe = async () => {
       const busy = await portBusy(selPort);
-      if (alive) setPortInUse(busy);
+      if (!alive) return;
+      setPortInUse(busy);
+      setPortHolder(busy ? await portOwner(selPort) : null);
     };
     void probe();
-    const t = window.setInterval(() => void probe(), 2000);
+    const t = window.setInterval(() => void probe(), 3000);
     return () => {
       alive = false;
       window.clearInterval(t);
@@ -89,9 +93,11 @@ export default function App() {
 
   const askStart = async (s: ServiceStatus) => {
     if (s.port != null && (await portBusy(s.port))) {
+      const holder = await portOwner(s.port);
+      const who = holder ? `占用方：${holder.name}（PID ${holder.pid}）。` : '';
       setDialog({
         title: `端口 ${s.port} 已被占用`,
-        body: `本机 ${s.port} 端口现在有程序在监听，但 VineNode 里「${s.name}」显示为未运行。很可能有一个不受 VineNode 管理的实例还在跑（例如旧看门狗拉起的）。再启动一个会发生端口冲突。可以先用 netstat -ano | findstr :${s.port} 看清占用进程，确认这是误报再继续。`,
+        body: `本机 ${s.port} 端口现在有程序在监听，但 VineNode 里「${s.name}」显示为未运行。${who}很可能是一个不受 VineNode 管理的实例还在跑（例如旧看门狗拉起的）。再启动一个会发生端口冲突。确认这是误报再继续。`,
         confirmLabel: '仍然启动',
         danger: true,
         onConfirm: async () => {
@@ -241,16 +247,21 @@ export default function App() {
                   <button className="btn primary" disabled={selected.status !== 'stopped' && selected.status !== 'crashed'} onClick={() => void askStart(selected)}>
                     启动
                   </button>
-                  <button className="btn" disabled={selected.status === 'stopped' || selected.status === 'crashed'} onClick={() => askRestart(selected)}>
+                  <button className="btn" disabled={selected.status === 'stopped' || selected.status === 'crashed' || selected.status === 'external'} onClick={() => askRestart(selected)}>
                     重启
                   </button>
-                  <button className="btn" disabled={selected.status === 'stopped' || selected.status === 'crashed'} onClick={() => askStop(selected)}>
+                  <button
+                    className="btn"
+                    disabled={selected.status === 'stopped' || selected.status === 'crashed' || selected.status === 'external'}
+                    title={selected.status === 'external' ? '外部进程没有输入管道，只能「强制结束」' : undefined}
+                    onClick={() => askStop(selected)}
+                  >
                     停止
                   </button>
                   <button className="btn danger" disabled={selected.pid == null} onClick={() => askKill(selected)}>
                     强制结束
                   </button>
-                  {selected.status !== 'stopped' && selected.status !== 'crashed' && (
+                  {selected.status !== 'stopped' && selected.status !== 'crashed' && selected.status !== 'external' && (
                     <button
                       className="btn"
                       title="维护模式：暂停后进程退出不会被自动拉起；恢复时打开开关再手动启动"
@@ -269,8 +280,16 @@ export default function App() {
                       停止并挂起
                     </button>
                   )}
-                  <label className="switch" title="关闭后，进程退出不再被拉起（维护模式）">
-                    <input type="checkbox" checked={selected.auto_restart} onChange={(e) => void run(api.setAuto(selected.id, e.target.checked))} />
+                  <label
+                    className="switch"
+                    title={selected.status === 'external' ? '外部进程不受自动重启管理' : '关闭后，进程退出不再被拉起（维护模式）'}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={selected.status === 'external'}
+                      checked={selected.auto_restart}
+                      onChange={(e) => void run(api.setAuto(selected.id, e.target.checked))}
+                    />
                     <span>自动重启</span>
                   </label>
                 </div>
@@ -281,11 +300,22 @@ export default function App() {
                   <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
                   <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
                 </div>
+                {selected.status === 'external' && (
+                  <div className="adopt-note">
+                    <b>外部进程 pid {selected.pid}</b>
+                    这是上一次守护退出时遗留、仍在运行的进程，VineNode 重新启动后认出了它：可以看状态、内存和日志，也能「强制结束」；但它的输出管道已经断开，没法再发命令或优雅停止。结束它之后再点「启动」，就回到正常托管。
+                  </div>
+                )}
                 {portInUse && selected.pid == null && (
                   <div className="warn-box port-warn">
                     <b>端口 {selected.port} 有程序在监听，但服务未由 VineNode 运行。</b>
-                    可能有一个外部实例（旧看门狗 / 手动启动）还在跑。此时点「启动」会弹确认；想确认占用方可以执行
-                    <code>netstat -ano | findstr :{selected.port}</code> 再看任务管理器里的 PID。
+                    {portHolder ? (
+                      <>
+                        当前占用方：<code>{portHolder.name}</code>（PID <code>{portHolder.pid}</code>）。
+                      </>
+                    ) : null}
+                    可能有一个外部实例（旧看门狗 / 手动启动）还在跑。此时点「启动」会弹确认；也可以执行
+                    <code>netstat -ano | findstr :{selected.port}</code> 自己核对。
                   </div>
                 )}
                 {selected.last_exit && (
@@ -313,7 +343,13 @@ export default function App() {
 
               {tab === 'terminal' && (
                 <section className="console">
-                  <TerminalView serviceId={selected.id} kind={selected.kind} running={selected.pid != null} onNotice={toast} />
+                  <TerminalView
+                    serviceId={selected.id}
+                    kind={selected.kind}
+                    running={selected.pid != null && selected.status !== 'external'}
+                    external={selected.status === 'external'}
+                    onNotice={toast}
+                  />
                 </section>
               )}
               {tab === 'config' && (
@@ -402,6 +438,8 @@ function exitKindLabel(kind: string): string {
       return '异常退出';
     case 'spawn-failed':
       return '启动失败';
+    case 'external-exit':
+      return '外部进程结束';
     default:
       return kind;
   }

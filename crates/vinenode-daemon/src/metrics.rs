@@ -29,3 +29,80 @@ pub fn rss_bytes(pid: u32) -> Option<u64> {
 pub fn rss_bytes(_pid: u32) -> Option<u64> {
     None
 }
+
+/// 进程是否仍在运行（打开句柄能读到 STILL_ACTIVE）。
+#[cfg(windows)]
+pub fn is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_alive(_pid: u32) -> bool {
+    false
+}
+
+/// 进程创建时间（FILETIME 100ns 计数），用于防 PID 复用。
+#[cfg(windows)]
+pub fn creation_time(pid: u32) -> Option<u64> {
+    use std::mem::zeroed;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let (mut created, mut exited, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = zeroed();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            None
+        } else {
+            Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn creation_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// 直接结束指定 pid（用于认领到的外部进程：没有 stdin，只能这样停）。
+#[cfg(windows)]
+pub fn terminate(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return Err(format!("无法打开进程 {pid}，可能已经退出"));
+        }
+        let ok = TerminateProcess(handle, 1);
+        CloseHandle(handle);
+        if ok == 0 {
+            Err(format!("结束进程 {pid} 失败"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate(_pid: u32) -> Result<(), String> {
+    Err("仅支持 Windows".into())
+}
