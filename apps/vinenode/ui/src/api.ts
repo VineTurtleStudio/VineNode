@@ -251,6 +251,8 @@ export const api = {
   tunnelSave: (tunnel: TunnelConfig) => vn({ cmd: 'tunnel-save', tunnel }),
   tunnelDelete: (id: string) => vn({ cmd: 'tunnel-delete', id }),
   tunnelToggle: (id: string, enabled: boolean) => vn({ cmd: 'tunnel-toggle', id, enabled }),
+  srvAutoSet: (enabled: boolean) => vn({ cmd: 'srv-auto-set', enabled }),
+  srvAutoSync: () => vn({ cmd: 'srv-auto-sync' }),
   networkApplyDns: () => vn({ cmd: 'network-apply-dns' }),
   daemonInfo: () => vn({ cmd: 'daemon-info' }),
   ddnsSync: () => vn({ cmd: 'ddns-sync' }),
@@ -542,6 +544,7 @@ export type TunnelConfig = {
   quota_gb: number;
   max_conns: number;
   weight: number;
+  srv: boolean;
   note: string;
 };
 
@@ -575,10 +578,44 @@ export type TunnelStatus = TunnelConfig & {
   last_error: string;
 };
 
+export type SrvDesired = {
+  tunnel_id: string;
+  tunnel: string;
+  target: string;
+  port: number;
+  priority: number;
+  weight: number;
+};
+
+export type SrvRecord = {
+  id: string;
+  name: string;
+  type: string;
+  ttl: number;
+  priority: number | null;
+  weight: number | null;
+  port: number | null;
+  target: string | null;
+};
+
+export type SrvState = {
+  enabled: boolean;
+  name: string;
+  ttl: number;
+  quota_cutoff: number;
+  last_ok_at: number;
+  last_ok: boolean;
+  message: string;
+  error: string;
+  records: SrvRecord[];
+  desired: SrvDesired[];
+};
+
 export type TunnelsData = {
   config_file: string;
   stats_file: string;
   tunnels: TunnelStatus[];
   count: number;
+  srv: SrvState;
   error: string | null;
 };

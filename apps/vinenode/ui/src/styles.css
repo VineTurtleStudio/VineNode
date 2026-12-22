@@ -2415,3 +2415,44 @@ input[type='checkbox'] {
 .tunnel-tbl td:nth-child(1) { min-width: 160px; max-width: 200px; }
 .tunnel-tbl td:nth-child(3) { min-width: 140px; }
 .tunnel-tbl th:last-child, .tunnel-tbl td:last-child { min-width: 140px; }
+/* ---------- 多洞 SRV 自动调度 ---------- */
+.srv-box {
+  margin: 10px 0 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border, #2c313c);
+  border-radius: 10px;
+  background: rgba(80, 140, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.srv-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.srv-head .srv-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.srv-head .hint {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.srv-desired,
+.srv-records {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.srv-desired .chip,
+.srv-records .chip {
+  font-size: 12px;
+}
+.srv-records .chip {
+  border-color: rgba(76, 195, 138, 0.45);
+}

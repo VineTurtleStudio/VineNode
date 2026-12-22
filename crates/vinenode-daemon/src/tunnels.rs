@@ -52,8 +52,10 @@ pub struct Tunnel {
     pub quota_gb: f64,
     /// 单洞最大同时连接数（0 = 不限）
     pub max_conns: u32,
-    /// 调度权重（预留给后续 SRV 自动权重）
+    /// 调度权重（多洞 SRV 自动调度用，0 = 不参与）
     pub weight: u32,
+    /// 是否参与多洞 SRV 自动调度（开启后 vined 会把它写进域名 SRV 记录）
+    pub srv: bool,
     pub note: String,
 }
 
@@ -77,6 +79,7 @@ impl Default for Tunnel {
             quota_gb: 0.0,
             max_conns: 0,
             weight: 100,
+            srv: true,
             note: String::new(),
         }
     }
@@ -190,6 +193,7 @@ struct Live {
 struct Mgr {
     data_dir: PathBuf,
     live: Mutex<HashMap<String, Live>>,
+    srv: Mutex<SrvState>,
 }
 
 static MGR: OnceLock<Arc<Mgr>> = OnceLock::new();
@@ -205,11 +209,13 @@ pub fn start(data_dir: &Path) {
     if MGR.get().is_some() {
         return;
     }
-    let mgr = Arc::new(Mgr { data_dir: data_dir.to_path_buf(), live: Mutex::new(HashMap::new()) });
+    let mgr = Arc::new(Mgr { data_dir: data_dir.to_path_buf(), live: Mutex::new(HashMap::new()), srv: Mutex::new(SrvState::default()) });
     if MGR.set(mgr.clone()).is_err() {
         return;
     }
+    let mgr2 = mgr.clone();
     thread::spawn(move || supervisor_loop(mgr));
+    thread::spawn(move || srv_loop(mgr2));
 }
 
 fn supervisor_loop(mgr: Arc<Mgr>) {
@@ -941,6 +947,7 @@ fn live_json(l: &Live, monthly: &Value) -> Value {
         "quota_gb": l.cfg.quota_gb,
         "max_conns": l.cfg.max_conns,
         "weight": l.cfg.weight,
+        "srv": l.cfg.srv,
         "note": l.cfg.note,
         "state": state,
         "proc_ok": l.proc_ok,
@@ -1009,10 +1016,276 @@ pub fn status(data_dir: &Path) -> Value {
         "stats_file": stats_path(data_dir).display().to_string(),
         "tunnels": list,
         "count": list.len(),
+        "srv": srv_status_json(data_dir),
         "error": err,
     })
 }
 
+// ---------- 多洞 SRV 自动调度（Cloudflare） ----------
+//
+// 开启后，vined 每 5 秒看一遍各隧道健康状态，把「在线且参与调度、未超配额」的隧道
+// 写成 `_minecraft._tcp.<mc>` 下的多条 SRV 记录（TTL 60 秒，优先级 10，权重取隧道 weight）；
+// 某个洞掉线 / 被停用 / 配额用到 90% 就把它从 SRV 里摘掉，恢复后再加回来。
+
+const SRV_TTL: u32 = 60;
+const SRV_TICK: Duration = Duration::from_secs(5);
+const SRV_CHANGE_MIN_GAP: Duration = Duration::from_secs(20);
+const SRV_RESYNC: Duration = Duration::from_secs(300);
+const SRV_QUOTA_CUTOFF: f64 = 0.9;
+
+struct SrvState {
+    last_try: Option<Instant>,
+    last_ok_at: i64,
+    last_ok: bool,
+    message: String,
+    error: String,
+    applied_fp: String,
+    desired: Vec<Value>,
+    records: Vec<Value>,
+}
+
+impl Default for SrvState {
+    fn default() -> Self {
+        Self { last_try: None, last_ok_at: 0, last_ok: false, message: String::new(), error: String::new(), applied_fp: String::new(), desired: Vec::new(), records: Vec::new() }
+    }
+}
+
+fn compute_srv_desired(mgr: &Mgr) -> (String, Vec<Value>) {
+    let tunnels = load_file(&mgr.data_dir).unwrap_or_default();
+    let live_map = mgr.live.lock().unwrap().clone();
+    let mut out: Vec<Value> = Vec::new();
+    for t in &tunnels {
+        if !t.srv || !t.enabled || t.weight == 0 || t.remote_host.trim().is_empty() || t.remote_port == 0 {
+            continue;
+        }
+        let Some(l) = live_map.get(&t.id) else { continue };
+        let up = l.remote_ok && (l.cfg.exe.trim().is_empty() || l.proc_ok) && l.proxy_ok;
+        if !up {
+            continue;
+        }
+        if t.quota_gb > 0.0 {
+            let qb = (t.quota_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            if qb > 0 && (l.month_up + l.month_down) as f64 / qb as f64 >= SRV_QUOTA_CUTOFF {
+                continue;
+            }
+        }
+        out.push(json!({
+            "tunnel_id": t.id,
+            "tunnel": t.name,
+            "target": t.remote_host.trim(),
+            "port": t.remote_port,
+            "priority": 10,
+            "weight": t.weight,
+        }));
+    }
+    out.sort_by(|a, b| (a["target"].as_str(), a["port"].as_u64()).cmp(&(b["target"].as_str(), b["port"].as_u64())));
+    let fp = out
+        .iter()
+        .map(|r| format!("{}:{}#{}", r["target"].as_str().unwrap_or(""), r["port"], r["weight"]))
+        .collect::<Vec<_>>()
+        .join("|");
+    (fp, out)
+}
+
+fn srv_loop(mgr: Arc<Mgr>) {
+    loop {
+        thread::sleep(SRV_TICK);
+        let net = crate::network::load_or_init(&mgr.data_dir);
+        if !net.srv_auto {
+            continue;
+        }
+        let (fp, desired) = compute_srv_desired(&mgr);
+        {
+            let mut st = mgr.srv.lock().unwrap();
+            st.desired = desired.clone();
+            if desired.is_empty() {
+                // 全部洞都不在线：保留现有 SRV，不去删玩家可能还在用的记录
+                if st.error != "当前没有可用隧道，已保留现有 SRV 记录" {
+                    st.error = "当前没有可用隧道，已保留现有 SRV 记录".into();
+                }
+                continue;
+            }
+            let changed = fp != st.applied_fp;
+            let due = st.last_try.map(|t| t.elapsed() >= SRV_CHANGE_MIN_GAP).unwrap_or(true);
+            let resync = st.last_try.map(|t| t.elapsed() >= SRV_RESYNC).unwrap_or(true);
+            if !((changed && due) || (resync && due)) {
+                continue;
+            }
+            st.last_try = Some(Instant::now());
+        }
+        let res = sync_srv_records(&mgr.data_dir, &desired);
+        let mut st = mgr.srv.lock().unwrap();
+        match res {
+            Ok(v) => {
+                let msg = v["message"].as_str().unwrap_or("").to_string();
+                let changed = v["changed"].as_bool() == Some(true);
+                st.last_ok_at = Local::now().timestamp();
+                st.last_ok = true;
+                st.message = msg.clone();
+                st.error.clear();
+                st.applied_fp = fp;
+                if let Some(a) = v["records"].as_array() {
+                    st.records = a.clone();
+                }
+                drop(st);
+                if changed {
+                    crate::supervisor::log_daemon(&mgr.data_dir, &format!("[srv] {msg}"));
+                    crate::supervisor::audit(&mgr.data_dir, "network", &format!("srv auto sync: {msg}"));
+                }
+            }
+            Err(e) => {
+                st.last_ok_at = Local::now().timestamp();
+                st.last_ok = false;
+                st.error = e.clone();
+                drop(st);
+                crate::supervisor::log_daemon(&mgr.data_dir, &format!("[srv] 同步失败：{e}"));
+            }
+        }
+    }
+}
+
+fn sync_srv_records(data_dir: &Path, desired: &[Value]) -> Result<Value, String> {
+    let cfg = crate::network::load_or_init(data_dir);
+    if cfg.srv_name.trim().is_empty() {
+        return Err("network.toml 里还没填 SRV 记录名（srv_name，例如 _minecraft._tcp.mc）".into());
+    }
+    let want = crate::network::fqdn(&cfg, &cfg.srv_name);
+    let list_path = format!("/zones/{}/dns_records?per_page=100&type=SRV&name={want}", cfg.zone_id);
+    let rec = crate::network::cf_call(&cfg, "GET", &list_path, None)?;
+    let mut existing: Vec<Value> = crate::network::simplify_records(&rec)
+        .into_iter()
+        .filter(|r| r["type"] == "SRV" && crate::network::norm(r["name"].as_str().unwrap_or("")) == want)
+        .collect();
+    let domain = crate::network::norm(&cfg.domain);
+    let relative = want.trim_end_matches(&format!(".{domain}")).to_string();
+    let mut created = 0u32;
+    let mut updated = 0u32;
+    let mut deleted = 0u32;
+    let mut kept: Vec<String> = Vec::new();
+    for d in desired {
+        let target = d["target"].as_str().unwrap_or("").trim().to_string();
+        let port = d["port"].as_u64().unwrap_or(0);
+        if target.is_empty() || port == 0 || port > 65535 {
+            continue;
+        }
+        let priority = d["priority"].as_u64().unwrap_or(10);
+        let weight = d["weight"].as_u64().unwrap_or(1).max(1);
+        let data = json!({"type": 1, "priority": priority, "weight": weight, "port": port, "target": target});
+        let pos = existing.iter().position(|r| {
+            let id = r["id"].as_str().unwrap_or("").to_string();
+            !kept.contains(&id) && r["port"].as_u64() == Some(port) && crate::network::norm(r["target"].as_str().unwrap_or("")) == crate::network::norm(&target)
+        });
+        match pos {
+            Some(i) => {
+                let r = &existing[i];
+                let id = r["id"].as_str().unwrap_or("").to_string();
+                let same = r["priority"].as_u64() == Some(priority) && r["weight"].as_u64() == Some(weight) && r["ttl"].as_u64() == Some(SRV_TTL as u64);
+                if !same {
+                    crate::network::cf_call(
+                        &cfg,
+                        "PATCH",
+                        &format!("/zones/{}/dns_records/{id}", cfg.zone_id),
+                        Some(json!({"type": "SRV", "name": want, "data": data, "ttl": SRV_TTL})),
+                    )?;
+                    updated += 1;
+                }
+                kept.push(id);
+            }
+            None => {
+                let c = crate::network::cf_call(
+                    &cfg,
+                    "POST",
+                    &format!("/zones/{}/dns_records", cfg.zone_id),
+                    Some(json!({"type": "SRV", "name": relative, "data": data, "ttl": SRV_TTL})),
+                )?;
+                let id = c["result"]["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() {
+                    kept.push(id.clone());
+                    existing.push(json!({"id": id, "name": want, "type": "SRV", "ttl": SRV_TTL, "priority": priority, "weight": weight, "port": port, "target": target}));
+                }
+                created += 1;
+            }
+        }
+    }
+    // 同名但不在期望列表里的记录删掉（它们由 vined 统一管理）
+    for r in existing.iter() {
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        if id.is_empty() || kept.contains(&id) {
+            continue;
+        }
+        crate::network::cf_call(&cfg, "DELETE", &format!("/zones/{}/dns_records/{id}", cfg.zone_id), None)?;
+        deleted += 1;
+    }
+    let changed = created + updated + deleted > 0;
+    let rec2 = crate::network::cf_call(&cfg, "GET", &list_path, None)?;
+    let records: Vec<Value> = crate::network::simplify_records(&rec2)
+        .into_iter()
+        .filter(|r| r["type"] == "SRV" && crate::network::norm(r["name"].as_str().unwrap_or("")) == want)
+        .collect();
+    let count = desired.len();
+    let msg = if changed {
+        format!("SRV 已同步为 {count} 条：新增 {created}、更新 {updated}、删除 {deleted}")
+    } else {
+        format!("SRV 已是最新：{count} 条记录")
+    };
+    Ok(json!({"changed": changed, "created": created, "updated": updated, "deleted": deleted, "count": count, "name": want, "message": msg, "records": records}))
+}
+
+/// 供「多洞穿透」状态接口返回的 SRV 调度信息。
+pub fn srv_status_json(data_dir: &Path) -> Value {
+    let cfg = crate::network::load_or_init(data_dir);
+    let want = if cfg.srv_name.trim().is_empty() { String::new() } else { crate::network::fqdn(&cfg, &cfg.srv_name) };
+    let (records, desired, last_ok_at, last_ok, message, error) = match MGR.get() {
+        Some(mgr) => {
+            let st = mgr.srv.lock().unwrap();
+            (st.records.clone(), st.desired.clone(), st.last_ok_at, st.last_ok, st.message.clone(), st.error.clone())
+        }
+        None => (Vec::new(), Vec::new(), 0i64, false, String::new(), String::new()),
+    };
+    json!({
+        "enabled": cfg.srv_auto,
+        "name": want,
+        "ttl": SRV_TTL,
+        "quota_cutoff": SRV_QUOTA_CUTOFF,
+        "last_ok_at": last_ok_at,
+        "last_ok": last_ok,
+        "message": message,
+        "error": error,
+        "records": records,
+        "desired": desired,
+    })
+}
+
+/// 打开 / 关闭多洞 SRV 自动调度（写 network.toml 的 srv_auto）。
+pub fn set_srv_auto(data_dir: &Path, enabled: bool) -> Result<Value, String> {
+    let cfg = crate::network::apply_patch(data_dir, &json!({"srv_auto": enabled}))?;
+    Ok(json!({"enabled": cfg.srv_auto}))
+}
+
+/// 立即按当前健康状态同步一次 SRV（需要 Cloudflare 凭据已配置在 network.toml）。
+pub fn srv_sync_now(data_dir: &Path) -> Result<Value, String> {
+    let mgr = MGR.get().cloned().ok_or("守护尚未启动隧道管理器")?;
+    let (fp, desired) = compute_srv_desired(&mgr);
+    if desired.is_empty() {
+        return Err("当前没有可用的隧道：需要至少一条「隧道在线」、勾选参与 SRV 调度、权重 > 0 且未超过流量配额".into());
+    }
+    let res = sync_srv_records(data_dir, &desired)?;
+    {
+        let mut st = mgr.srv.lock().unwrap();
+        st.last_try = Some(Instant::now());
+        st.last_ok_at = Local::now().timestamp();
+        st.last_ok = true;
+        st.message = res["message"].as_str().unwrap_or("").to_string();
+        st.error.clear();
+        st.applied_fp = fp;
+        st.desired = desired;
+        if let Some(a) = res["records"].as_array() {
+            st.records = a.clone();
+        }
+    }
+    let msg = res["message"].as_str().unwrap_or("").to_string();
+    Ok(json!({"result": res, "srv": srv_status_json(data_dir), "message": msg}))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,6 +36,8 @@ pub struct NetworkConfig {
     pub ddns_auto: bool,
     /// 自动同步间隔（分钟，1–1440）
     pub ddns_interval_mins: u64,
+    /// 多洞 SRV 自动调度：由 vined 按隧道健康状态维护 _minecraft._tcp 下的多条 SRV 记录
+    pub srv_auto: bool,
 }
 
 impl Default for NetworkConfig {
@@ -53,6 +55,7 @@ impl Default for NetworkConfig {
             ddns_record: "mc.grapeleafi.top".into(),
             ddns_auto: false,
             ddns_interval_mins: 10,
+            srv_auto: false,
         }
     }
 }
@@ -120,6 +123,7 @@ pub fn apply_patch(data_dir: &Path, patch: &Value) -> Result<NetworkConfig, Stri
             "mc_host" => cfg.mc_host = s(),
             "srv_name" => cfg.srv_name = s(),
             "srv_target" => cfg.srv_target = s(),
+            "srv_auto" => cfg.srv_auto = v.as_bool().unwrap_or_else(|| v.as_str().map(|x| x == "true" || x == "1").unwrap_or(false)),
             "ddns_record" => cfg.ddns_record = s(),
             "ddns_auto" => cfg.ddns_auto = v.as_bool().unwrap_or_else(|| v.as_str().map(|x| x == "true" || x == "1").unwrap_or(false)),
             "ddns_interval_mins" => {
@@ -168,7 +172,7 @@ fn cf_error(v: &Value) -> String {
     }
 }
 
-fn cf_call(cfg: &NetworkConfig, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+pub(crate) fn cf_call(cfg: &NetworkConfig, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     if cfg.api_token.trim().is_empty() {
         return Err("尚未配置 Cloudflare API Token".into());
     }
@@ -201,7 +205,7 @@ fn cf_call(cfg: &NetworkConfig, method: &str, path: &str, body: Option<Value>) -
     }
 }
 
-fn simplify_records(v: &Value) -> Vec<Value> {
+pub(crate) fn simplify_records(v: &Value) -> Vec<Value> {
     v["result"]
         .as_array()
         .cloned()
@@ -218,11 +222,11 @@ fn simplify_records(v: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn norm(name: &str) -> String {
+pub(crate) fn norm(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn fqdn(cfg: &NetworkConfig, name: &str) -> String {
+pub(crate) fn fqdn(cfg: &NetworkConfig, name: &str) -> String {
     let n = norm(name);
     let d = norm(&cfg.domain);
     if n == d || n.ends_with(&format!(".{d}")) || d.is_empty() {
@@ -317,6 +321,7 @@ pub fn status(data_dir: &Path) -> Value {
         "config_file": config_path(data_dir).display().to_string(),
         "domain": cfg.domain,
         "mc_host": cfg.mc_host,
+        "srv_auto": cfg.srv_auto,
         "connect": {
             "address": connect_addr,
             "srv": if cfg.srv_name.is_empty() { Value::Null } else { json!({"name": fqdn(&cfg, &cfg.srv_name), "target": cfg.srv_target, "port": cfg.srv_port}) },

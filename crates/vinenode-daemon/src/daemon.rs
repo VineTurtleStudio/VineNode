@@ -761,7 +761,29 @@ impl Daemon {
                     Err(e) => Response::err(format!("切换隧道失败：{e}")),
                 }
             }
-            Request::NetworkConfig => Response::ok(network::config_json(&self.data_dir)),
+            Request::SrvAutoSet { enabled } => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::tunnels::set_srv_auto(&data_dir, enabled)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "network", &format!("srv auto: enabled={enabled}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("设置 SRV 自动调度失败：{e}")),
+                }
+            }
+            Request::SrvAutoSync => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::tunnels::srv_sync_now(&data_dir)).await {
+                    Ok(Ok(v)) => {
+                        let msg = v["message"].as_str().unwrap_or("").to_string();
+                        audit(&self.data_dir, "network", &format!("srv sync now: {msg}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("同步 SRV 失败：{e}")),
+                }
+            }            Request::NetworkConfig => Response::ok(network::config_json(&self.data_dir)),
             Request::SetNetworkConfig { patch } => match network::apply_patch(&self.data_dir, &patch) {
                 Ok(cfg) => {
                     audit(&self.data_dir, "network", "network settings updated");

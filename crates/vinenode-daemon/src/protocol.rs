@@ -128,6 +128,9 @@ pub enum Request {
     TunnelSave { tunnel: Value },
     TunnelDelete { id: String },
     TunnelToggle { id: String, enabled: bool },
+    /// 多洞 SRV 自动调度：开关（写 network.toml 的 srv_auto）与立即同步
+    SrvAutoSet { enabled: bool },
+    SrvAutoSync,
     NetworkConfig,
     SetNetworkConfig { patch: Value },
     NetworkStatus,

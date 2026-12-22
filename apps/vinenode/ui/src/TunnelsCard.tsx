@@ -22,6 +22,7 @@ const EMPTY: TunnelConfig = {
   quota_gb: 0,
   max_conns: 0,
   weight: 100,
+  srv: true,
   note: '',
 };
 
@@ -84,6 +85,7 @@ export default function TunnelsCard({ onNotice, ask }: Props) {
   const [isNew, setIsNew] = useState(false);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState('');
+  const [srvBusy, setSrvBusy] = useState(false);
 
   const load = useCallback(async () => {
     const r = await api.tunnelsStatus();
@@ -131,9 +133,36 @@ export default function TunnelsCard({ onNotice, ask }: Props) {
       quota_gb: cfg.quota_gb,
       max_conns: cfg.max_conns,
       weight: cfg.weight,
+      srv: cfg.srv ?? true,
       note: cfg.note,
     };
     setEditing(base);
+  };
+
+  const setSrvAuto = async (enabled: boolean) => {
+    setSrvBusy(true);
+    const r = await api.srvAutoSet(enabled);
+    setSrvBusy(false);
+    if (r.ok) {
+      onNotice(enabled ? '已开启多洞 SRV 自动调度：几秒内把在线隧道写入域名 SRV 记录' : '已关闭多洞 SRV 自动调度（域名上现有 SRV 记录不会被删除）');
+      void load();
+      if (enabled) window.setTimeout(() => void load(), 2500);
+    } else {
+      onNotice(r.error ?? '切换失败');
+    }
+  };
+
+  const srvSyncNow = async () => {
+    setSrvBusy(true);
+    const r = await api.srvAutoSync();
+    setSrvBusy(false);
+    if (r.ok) {
+      const d = r.data as { message?: string };
+      onNotice(d?.message ? `SRV 同步完成：${d.message}` : 'SRV 同步完成');
+      void load();
+    } else {
+      onNotice(r.error ?? 'SRV 同步失败');
+    }
   };
 
   const save = async () => {
@@ -204,6 +233,63 @@ export default function TunnelsCard({ onNotice, ask }: Props) {
         每条隧道用不同的「本机入口端口」（如 25571、25572…）。在供应商那边把隧道的本地目标填成 <span className="mono">127.0.0.1:入口端口</span>（樱花 / OpenFrp 等的 frpc 配置里就是 <span className="mono">localIP = 127.0.0.1</span>、<span className="mono">localPort = 入口端口</span>），vined 会把它转到 MC 的服务端口。玩家那边每条隧道各有一个「远端地址:端口」，谁连哪条可以手动分，后续版本会按负载自动分配。
       </div>
 
+      {data?.srv &&
+        (() => {
+          const s = data.srv;
+          const live = s.records ?? [];
+          const desired = s.desired ?? [];
+          return (
+            <div className="srv-box">
+              <div className="srv-head">
+                <label className="chk srv-switch">
+                  <input type="checkbox" checked={s.enabled} disabled={srvBusy} onChange={(e) => void setSrvAuto(e.target.checked)} />
+                  <span>
+                    <b>多洞接入域名</b>（自动维护 SRV 记录）
+                  </span>
+                </label>
+                <span className="hint">
+                  记录 <span className="mono">{s.name || '（未配置 srv_name）'}</span> · TTL {s.ttl}s · 在线的洞按权重自动写入，掉线 / 停用 / 配额用到 {Math.round(s.quota_cutoff * 100)}% 自动摘除
+                </span>
+                <button className="btn small" disabled={srvBusy || !s.enabled} onClick={() => void srvSyncNow()}>
+                  立即同步
+                </button>
+              </div>
+              {!s.enabled ? (
+                <div className="hint">
+                  未开启：域名上现有的 SRV 记录不会被改动。开启后 vined 会接管 <span className="mono">{s.name || '_minecraft._tcp.mc'}</span> 下的全部 SRV 记录（你自己在 Cloudflare 手动建的同名 SRV 会被移除），玩家只要连域名就能随机落到在线的洞。
+                </div>
+              ) : (
+                <>
+                  <div className="hint">
+                    {s.last_ok_at ? `上次同步 ${new Date(s.last_ok_at * 1000).toLocaleTimeString('zh-CN', { hour12: false })} · ` : ''}
+                    {s.error ? <span className="bad-text">{s.error}</span> : s.last_ok ? <span className="ok-text">{s.message || '已同步'}</span> : '等待首次同步…'}
+                  </div>
+                  {desired.length > 0 && (
+                    <div className="srv-desired">
+                      <span className="hint">当前参与调度的洞：</span>
+                      {desired.map((d) => (
+                        <span className="chip" key={`${d.target}:${d.port}`}>
+                          {d.tunnel} → {d.target}:{d.port} · 权重 {d.weight}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {live.length > 0 && (
+                    <div className="srv-records">
+                      <span className="hint">域名上现有 {live.length} 条：</span>
+                      {live.map((r) => (
+                        <span className="chip mono" key={r.id}>
+                          {r.target}:{r.port} · 优先级 {r.priority ?? 0} · 权重 {r.weight ?? 0} · TTL {r.ttl ?? 0}s
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+
       {tunnels.length === 0 ? (
         <div className="empty">还没有配置隧道。点右上角「＋ 添加隧道」，下面也有推荐的穿透服务可以先注册。</div>
       ) : (
@@ -231,6 +317,7 @@ export default function TunnelsCard({ onNotice, ask }: Props) {
                       {t.region && <span className="chip">{t.region}</span>}
                       {t.bandwidth_kbps > 0 && <span className="chip">{t.bandwidth_kbps} kbps 上限</span>}
                       {t.max_conns > 0 && <span className="chip">最多 {t.max_conns} 人</span>}
+                      {t.srv ? <span className="chip">SRV 权重 {t.weight}</span> : <span className="chip">不参与 SRV</span>}
                     </div>
                     {t.note && <div className="hint">{t.note}</div>}
                   </td>
@@ -375,9 +462,16 @@ export default function TunnelsCard({ onNotice, ask }: Props) {
               <input className="txt" type="number" min={0} value={editing.max_conns} onChange={(e) => setEditing({ ...editing, max_conns: Math.max(0, parseInt(e.target.value, 10) || 0) })} />
             </div>
             <div className="field">
-              <label>调度权重（预留）</label>
+              <label>调度权重（SRV weight，1–1000）</label>
               <input className="txt" type="number" min={1} max={1000} value={editing.weight} onChange={(e) => setEditing({ ...editing, weight: Math.max(1, parseInt(e.target.value, 10) || 100) })} />
-              <span className="hint">后续按权重自动写 SRV 分配新玩家时使用</span>
+              <span className="hint">数字越大，解析域名的玩家被分到这条洞的概率越高（例如主力洞 2、备用洞 1）</span>
+            </div>
+            <div className="field">
+              <label>参与 SRV 调度</label>
+              <label className="chk">
+                <input type="checkbox" checked={editing.srv} onChange={(e) => setEditing({ ...editing, srv: e.target.checked })} />
+                <span>{editing.srv ? '在线时自动写入域名 SRV 记录' : '不写入 SRV（只能手动填远端地址连接）'}</span>
+              </label>
             </div>
             <div className="field span-2">
               <label>备注</label>
