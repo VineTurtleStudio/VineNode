@@ -235,6 +235,52 @@ impl Daemon {
                 }
                 None => Response::err(format!("unknown service '{id}'")),
             },
+            Request::Players { id } => match self.cfg_of(&id) {
+                Some(cfg) => Response::ok(crate::players::read(&cfg)),
+                None => Response::err(format!("unknown service '{id}'")),
+            },
+            Request::PlayerAction { id, action, target, level, reason } => {
+                let Some(h) = self.find(&id) else {
+                    return Response::err(format!("unknown service '{id}'"));
+                };
+                let (cfg, status, has_pid) = {
+                    let s = h.shared.lock().unwrap();
+                    (s.cfg.clone(), s.status.clone(), s.pid.is_some())
+                };
+                if cfg.kind != vinenode_core::ServiceKind::McJava {
+                    return Response::err("玩家管理只支持 Minecraft 服务");
+                }
+                let res: Result<serde_json::Value, String> = match status.as_str() {
+                    "starting" => Err("服务正在启动，等进入「运行中」再操作".into()),
+                    "stopping" => Err("服务正在停止，稍后再试".into()),
+                    "running" if has_pid => match crate::players::command_for(&action, &target, level, reason.as_deref()) {
+                        Ok(line) => match self.ctrl(&id, |r| Ctrl::Send { line: line.clone(), reply: r }).await {
+                            Ok(()) => Ok(json!({"via": "console", "command": line})),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                    // 已停止 / 已熔断 / 外部进程：直接改文件，下次启动生效
+                    _ => {
+                        let c = cfg.clone();
+                        let a = action.clone();
+                        let t = target.clone();
+                        let r = reason.clone();
+                        match tokio::task::spawn_blocking(move || crate::players::apply_files(&c, &a, &t, level, r.as_deref())).await {
+                            Ok(Ok(())) => Ok(json!({"via": "file"})),
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(format!("task failed: {e}")),
+                        }
+                    }
+                };
+                match res {
+                    Ok(v) => {
+                        audit(&self.data_dir, &id, &format!("players: {action} {target} via {}", v["via"].as_str().unwrap_or("?")));
+                        Response::ok(v)
+                    }
+                    Err(e) => Response::err(e),
+                }
+            }
             Request::Backups { id } => match self.cfg_of(&id) {
                 Some(_) => Response::ok(crate::config::list_backups(&self.data_dir, &id)),
                 None => Response::err(format!("unknown service '{id}'")),

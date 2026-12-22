@@ -52,7 +52,67 @@ export async function portOwner(port: number): Promise<PortOwner | null> {
   }
 }
 
+export type McPing = {
+  ok: boolean;
+  addr: string | null;
+  version: string | null;
+  protocol: number | null;
+  players_online: number | null;
+  players_max: number | null;
+  sample: string[];
+  description: string | null;
+  latency_ms: number | null;
+  error: string | null;
+};
+
+/** Minecraft Server List Ping（GUI 侧直连本机端口，不经过 vined）。 */
+export async function mcPing(port: number): Promise<McPing> {
+  try {
+    return await invoke<McPing>('mc_ping', { port });
+  } catch (e) {
+    return {
+      ok: false,
+      addr: null,
+      version: null,
+      protocol: null,
+      players_online: null,
+      players_max: null,
+      sample: [],
+      description: null,
+      latency_ms: null,
+      error: String(e),
+    };
+  }
+}
+
+export type WhitelistEntry = { name: string; uuid: string };
+export type OpEntry = { name: string; uuid: string; level: number };
+export type BannedPlayer = { name: string; uuid: string; reason?: string; created?: string; source?: string; expires?: string };
+export type BannedIp = { ip: string; reason?: string; created?: string; source?: string; expires?: string };
+
+export type PlayersData = {
+  dir: string;
+  online_mode: boolean;
+  whitelist: WhitelistEntry[];
+  ops: OpEntry[];
+  banned_players: BannedPlayer[];
+  banned_ips: BannedIp[];
+};
+
+export type PlayerAction =
+  | 'whitelist-add'
+  | 'whitelist-remove'
+  | 'op'
+  | 'deop'
+  | 'ban'
+  | 'pardon'
+  | 'ban-ip'
+  | 'unban-ip';
+
 export const api = {
+  players: (id: string) => vn({ cmd: 'players', id }),
+  playerAction: (id: string, action: PlayerAction, target: string, extra: { level?: number; reason?: string } = {}) =>
+    vn({ cmd: 'player-action', id, action, target, ...extra }),
   status: () => vn({ cmd: 'status' }),
   start: (id: string) => vn({ cmd: 'start', id }),
   stop: (id: string, force = false) => vn({ cmd: 'stop', id, force }),

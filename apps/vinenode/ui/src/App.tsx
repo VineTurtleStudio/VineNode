@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, fmtBytes, fmtUptime, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
+import { api, fmtBytes, fmtUptime, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
 import CreateView from './CreateView';
 import LogsView from './LogsView';
 import NetworkView from './NetworkView';
+import PlayersView from './PlayersView';
 
-type Tab = 'terminal' | 'config' | 'backup';
+type Tab = 'terminal' | 'players' | 'config' | 'backup';
 type View = 'service' | 'logs' | 'create' | 'network';
 
 type Dialog = {
@@ -29,6 +30,7 @@ export default function App() {
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [portInUse, setPortInUse] = useState<boolean>(false);
   const [portHolder, setPortHolder] = useState<PortOwner | null>(null);
+  const [ping, setPing] = useState<McPing | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const toast = useCallback((msg: string) => {
@@ -90,6 +92,34 @@ export default function App() {
       window.clearInterval(t);
     };
   }, [selId, selPid, selPort]);
+
+  const selKind = selected?.kind ?? null;
+  const selRunning = selected?.pid != null && selected?.status === 'running';
+  // Minecraft 服务运行中时定时做 Server List Ping，显示在线人数与版本
+  useEffect(() => {
+    setPing(null);
+    if (selKind !== 'mc-java' || !selRunning || selPort == null) return;
+    let alive = true;
+    let busy = false;
+    const probe = async () => {
+      if (busy) return;
+      busy = true;
+      const p = await mcPing(selPort);
+      busy = false;
+      if (alive) setPing(p);
+    };
+    void probe();
+    const t = window.setInterval(() => void probe(), 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [selKind, selRunning, selPort]);
+
+  // 选中的服务不是 MC 时，玩家页签自动退回终端
+  useEffect(() => {
+    if (tab === 'players' && selKind !== 'mc-java') setTab('terminal');
+  }, [tab, selKind]);
 
   const askStart = async (s: ServiceStatus) => {
     if (s.port != null && (await portBusy(s.port))) {
@@ -299,7 +329,26 @@ export default function App() {
                   <Stat label="常驻内存" value={selected.mem_bytes != null ? fmtBytes(selected.mem_bytes) : '—'} />
                   <Stat label="监听端口" value={selected.port != null ? String(selected.port) : '—'} />
                   <Stat label="进程 PID" value={selected.pid != null ? String(selected.pid) : '—'} />
+                  {selected.kind === 'mc-java' && (
+                    <Stat
+                      label="在线玩家"
+                      value={
+                        ping?.ok
+                          ? `${ping.players_online ?? 0} / ${ping.players_max ?? '?'}`
+                          : selected.status === 'running'
+                            ? '…'
+                            : '—'
+                      }
+                    />
+                  )}
                 </div>
+                {selected.kind === 'mc-java' && ping?.ok && (ping.version || ping.description) && (
+                  <div className="svc-ping-line">
+                    {ping.version && <span className="chip on">{ping.version}</span>}
+                    {ping.latency_ms != null && <span className="chip">{ping.latency_ms} ms</span>}
+                    {ping.description && <span className="ping-motd">{ping.description}</span>}
+                  </div>
+                )}
                 {selected.status === 'external' && (
                   <div className="adopt-note">
                     <b>外部进程 pid {selected.pid}</b>
@@ -329,11 +378,12 @@ export default function App() {
 
               <nav className="tabs">
                 {(
-                  [
+                  ([
                     ['terminal', '终端'],
+                    ...(selected.kind === 'mc-java' ? [['players', '玩家']] : []),
                     ['config', '配置'],
                     ['backup', '备份'],
-                  ] as [Tab, string][]
+                  ] as [Tab, string][])
                 ).map(([k, label]) => (
                   <button key={k} className={`tab ${tab === k ? 'active' : ''}`} onClick={() => setTab(k)}>
                     {label}
@@ -350,6 +400,11 @@ export default function App() {
                     external={selected.status === 'external'}
                     onNotice={toast}
                   />
+                </section>
+              )}
+              {tab === 'players' && selected.kind === 'mc-java' && (
+                <section className="page-wrap">
+                  <PlayersView key={selected.id} service={selected} onNotice={toast} ask={setDialog} />
                 </section>
               )}
               {tab === 'config' && (

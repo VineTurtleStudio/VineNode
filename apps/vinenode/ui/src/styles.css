@@ -1891,3 +1891,108 @@ input[type='checkbox'] {
   color: #a9c2ff;
   margin-right: 6px;
 }
+
+/* ---------- 0.2.4 玩家管理与在线状态 ---------- */
+.players-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.players-page .card-foot {
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.players-page .field.grow {
+  flex: 1 1 200px;
+}
+
+.players-page .field input.txt,
+.players-page .field select {
+  min-width: 180px;
+  height: 34px;
+}
+
+.players-page .field.grow input.txt {
+  width: 100%;
+}
+
+.ping-card {
+  border-color: rgba(61, 220, 151, 0.35);
+  background: linear-gradient(180deg, rgba(61, 220, 151, 0.08), rgba(61, 220, 151, 0.02));
+}
+
+.ping-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.ping-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ping-online {
+  font-size: 30px;
+  font-weight: 700;
+  color: #7ff0bd;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.ping-max {
+  font-size: 16px;
+  font-weight: 500;
+  color: #7ea88f;
+}
+
+.ping-label {
+  font-size: 12.5px;
+  color: #9bb3a6;
+}
+
+.ping-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: #a9b6d6;
+}
+
+.ping-motd {
+  color: #d5def5;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ping-sample {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(127, 240, 189, 0.2);
+  font-size: 12.5px;
+  color: #a9c2b6;
+  user-select: text;
+}
+
+.svc-ping-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: #a9b6d6;
+  flex-wrap: wrap;
+}
+
+.players-page .card-foot {
+  justify-content: flex-start;
+}

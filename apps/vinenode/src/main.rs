@@ -133,6 +133,171 @@ fn find_port_owner(port: u16) -> Option<PortOwner> {
     Some(PortOwner { pid, name })
 }
 
+#[derive(serde::Serialize, Default)]
+struct McPing {
+    ok: bool,
+    /// 服务器地址（127.0.0.1:port），成功时有
+    addr: Option<String>,
+    version: Option<String>,
+    protocol: Option<i64>,
+    players_online: Option<u32>,
+    players_max: Option<u32>,
+    sample: Vec<String>,
+    description: Option<String>,
+    latency_ms: Option<f64>,
+    error: Option<String>,
+}
+
+/// Minecraft Server List Ping（Java 版协议）：握手 → 状态请求 → 读 JSON → ping/pong 测延迟。
+/// 只连接本机，用于在界面显示在线人数、版本和 MOTD；不经过 vined。
+#[tauri::command]
+async fn mc_ping(port: u16) -> McPing {
+    tauri::async_runtime::spawn_blocking(move || mc_ping_blocking(port, Duration::from_millis(1500)))
+        .await
+        .unwrap_or_else(|_| McPing { error: Some("探测线程失败".into()), ..Default::default() })
+}
+
+fn mc_ping_blocking(port: u16, timeout: Duration) -> McPing {
+    match mc_ping_inner(port, timeout) {
+        Ok(p) => p,
+        Err(e) => McPing { error: Some(e), ..Default::default() },
+    }
+}
+
+fn mc_ping_inner(port: u16, timeout: Duration) -> Result<McPing, String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    // 握手包：id=0x00, protocol, host, port, next_state=1(status)
+    let mut body = Vec::new();
+    write_varint(&mut body, 0x00);
+    write_varint(&mut body, 770);
+    let host = b"127.0.0.1";
+    write_varint(&mut body, host.len() as i32);
+    body.extend_from_slice(host);
+    body.extend_from_slice(&port.to_be_bytes());
+    write_varint(&mut body, 1);
+    let mut out = Vec::new();
+    write_varint(&mut out, body.len() as i32);
+    out.extend_from_slice(&body);
+    // 状态请求：len=1, id=0x00
+    out.extend_from_slice(&[0x01, 0x00]);
+    stream.write_all(&out).map_err(|e| e.to_string())?;
+
+    let mut r = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let _len = read_varint(&mut r).map_err(|e| format!("读取响应失败：{e}"))?;
+    let pid = read_varint(&mut r).map_err(|e| format!("读取响应失败：{e}"))?;
+    if pid != 0 {
+        return Err(format!("意外的包类型 0x{pid:02x}"));
+    }
+    let jlen = read_varint(&mut r).map_err(|e| format!("读取响应失败：{e}"))?;
+    if jlen <= 0 || jlen > 1 << 20 {
+        return Err("响应长度异常".into());
+    }
+    let mut data = vec![0u8; jlen as usize];
+    r.read_exact(&mut data).map_err(|e| format!("读取响应失败：{e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&data).map_err(|e| format!("解析响应失败：{e}"))?;
+
+    // ping/pong 测延迟（失败不影响结果）
+    let t0 = std::time::Instant::now();
+    let mut ping = vec![0x09u8, 0x01];
+    ping.extend_from_slice(&t0.elapsed().as_nanos().to_be_bytes());
+    let latency_ms = if stream.write_all(&ping).is_ok() {
+        let mut hdr = [0u8; 2];
+        if r.read_exact(&mut hdr).is_ok() && hdr == [0x09, 0x01] {
+            let mut payload = [0u8; 8];
+            if r.read_exact(&mut payload).is_ok() {
+                // 本机往返常常不到 1ms，保留一位小数才有意义
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                Some((ms * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let sample = v["players"]["sample"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    Ok(McPing {
+        ok: true,
+        addr: Some(format!("127.0.0.1:{port}")),
+        version: v["version"]["name"].as_str().map(String::from),
+        protocol: v["version"]["protocol"].as_i64(),
+        players_online: v["players"]["online"].as_u64().map(|x| x as u32),
+        players_max: v["players"]["max"].as_u64().map(|x| x as u32),
+        sample,
+        description: v.get("description").map(|d| strip_mc_codes(&desc_text(d))),
+        latency_ms,
+        error: None,
+    })
+}
+
+fn write_varint(buf: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        buf.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint<R: std::io::Read>(r: &mut R) -> std::io::Result<i32> {
+    let mut val: i32 = 0;
+    for i in 0..5 {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b)?;
+        val |= ((b[0] & 0x7f) as i32) << (7 * i);
+        if b[0] & 0x80 == 0 {
+            return Ok(val);
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "varint too long"))
+}
+
+/// description 可能是字符串，也可能是 {"text": "...", "extra": [...]} 结构。
+fn desc_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a.iter().map(desc_text).collect::<Vec<_>>().join(""),
+        serde_json::Value::Object(o) => {
+            let mut s = o.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if let Some(extra) = o.get("extra") {
+                s.push_str(&desc_text(extra));
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// 去掉 Minecraft 的 § 颜色/格式代码。
+fn strip_mc_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -154,7 +319,7 @@ fn portable_webview_profile() -> PathBuf {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner])
+        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping])
         .setup(|app| {
             // If the daemon isn't already running, start it alongside the console.
             tauri::async_runtime::spawn(async move {

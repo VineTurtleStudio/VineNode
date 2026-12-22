@@ -52,6 +52,18 @@ pub enum Request {
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },
+    /// Read whitelist / ops / banned players / banned IPs (Minecraft services).
+    Players { id: String },
+    /// Player management: whitelist-add | whitelist-remove | op | deop | ban | pardon | ban-ip | unban-ip.
+    PlayerAction {
+        id: String,
+        action: String,
+        target: String,
+        #[serde(default)]
+        level: Option<u8>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Remove a service from the daemon (must be stopped first).
     RemoveService { id: String },
     /// Probe local runtimes (java / node) and common install folders.

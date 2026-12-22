@@ -5,5 +5,6 @@ pub mod daemon;
 pub mod ipc;
 pub mod metrics;
 pub mod owned;
+pub mod players;
 pub mod protocol;
 pub mod supervisor;

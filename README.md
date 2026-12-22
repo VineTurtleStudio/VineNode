@@ -12,10 +12,11 @@
 - **M3 已落地**：`配置` 标签页（运行设置：退出策略 / 自启动 / mc-java 的 Xms·Xmx，直接改 `service.toml` 保留注释；`server.properties` 按中文标签分组表单，未知键归入“其他”原样保留，保存只写改动项并自动留 `.bak-时间` 备份）、`备份` 标签页（世界目录 zip 冷备份、列表、恢复、删除；恢复需先停服，旧世界改名为 `world.before-restore-<时间>`，跳过 `session.lock`）；守护每轮循环从共享配置刷新，改设置无需重启 `vined`
 - **M4 已落地**：`网络` 页 —— 玩家连接地址卡片（一键复制）、Cloudflare zone 与 DNS 记录表（可筛选）、SRV 记录与期望值比对、樱花穿透三段探测（frpc 进程 / 隧道远端节点可达 / 本地端口监听）、DDNS 公网 IP 对比与手动同步（更新或新建 A 记录，仅在点击时执行）、主域名 HTTP 可达性；下方可折叠编辑 `data\network.toml`（首次启动自动从旧 `ddns\config.json` 导入 Zone ID 与 Token，密钥只留在本机）
 - **M5 已落地**：动态增删服务（`register_service` / `remove-service`，移除只删定义、保留非空备份）、`＋ 新建服务` 向导 —— Minecraft 从零安装（原版 / Paper / Fabric / Arclight，版本清单 900+ 版本按正式版/快照筛选，加载器可用性实时查询，Java 运行时探测与 Temurin 镜像下载，EULA、`server.properties`、`service.toml` 全自动生成，安装后可直接启动）、登记已有 VineChat / FileBridge 目录、登记任意自定义进程；进度条 + 步骤 + 实时日志，任务在后台运行；`VineNode.exe` 启动时若 `vined` 未运行会自动拉起同目录的 `vined.exe daemon`
+- **0.2.4 已落地**：Minecraft 服务新增「玩家」标签页 —— 白名单 / OP / 封禁玩家 / 封禁 IP 四个列表的增删，服务运行中走控制台命令即时生效，未运行时直接改 `whitelist.json` / `ops.json` / `banned-players.json` / `banned-ips.json` 下次启动生效；离线服务器按名字算离线 UUID，正版服务器自动查 Mojang。服务头部与玩家页新增 Server List Ping：在线人数 / 上限、服务器版本和协议号、MOTD、延迟（保留一位小数），运行中每 5 秒刷新一次
 - **0.2.3 已落地**：孤儿认领（`owned.json`）—— `vined` 拉起服务时记下根进程 pid + 创建时间，守护异常退出后重启，若该进程还活着就认领为「外部进程」（`external` 状态）：能看运行时长、内存和从日志文件恢复的输出，可强制结束；不能写 stdin、不能优雅停止、不参与自动重启。第一次用上了隔离测试实例（`test-instance\` + 第二台 MC 服务器）走完全流程。GUI 新增端口占用归属：直接显示监听该端口的进程名和 PID
 - **0.2.2 已落地**：顶部新增「日志」总览页（跨服务聚合、按服务/关键字筛选并高亮、暂停/继续、清空、未跟随底部时出现「跳到最新」）；GUI 侧新增本机端口探测 —— 服务显示未运行但端口有监听时，服务页给出黄色提示条；点「启动」前先探测端口，被占用时弹确认框并给出排查命令（不依赖 `vined` 版本，现役旧守护下也生效）
 - **M6 部分回退（0.2.1）**：release 双 exe 已绿色部署到 `C:\VineTurtleStudio\Tools\VineNode\`，但**生产自启仍由旧机制负责**：登录自启任务 `VineNode-Daemon` 已注销，三个服务的 `[autostart] enabled` 全部改为 `false`。原因是那几台服务是长期在跑的，VineNode 目前只作为本机测试控制台，避免和旧守护抢同一个端口、把在跑的服务打断
-- **未做**：PTY/ConPTY 终端、白名单 / OP / 封禁表单、mods/plugins 开关、RCON 热备份、插件安装器、导入已有整合包
+- **未做**：PTY/ConPTY 终端、mods/plugins 开关、RCON 热备份、插件安装器、导入已有整合包、在线玩家实时踢人/发消息
 
 ## 与旧守护的关系（重要）
 
@@ -155,7 +156,7 @@ trigger = "logon"
 
 ## 测试实例（隔离，不碰生产）
 
-`test-instance\data` 是一套独立的数据目录，配独立管道 `\\.\pipe\vinenode-test`，里面登记了一台测试用 MC 服务器 `mctest`（Paper 1.21.11，端口 25566，目录 `C:\VineTurtleStudio\MinecraftServerTest`，是用「从零搭建」装出来的）。和生产三服务（25565 / 8080 / 8787 + `\\.\pipe\vinenode`）完全隔开。
+`test-instance\data` 是一套独立的数据目录，配独立管道 `\\.\pipe\vinenode-test`，里面登记了一台测试用 MC 服务器 `mctest`（Paper 1.21.11，端口 25566，目录 `C:\VineTurtleStudio\MinecraftServerTest`，是用「从零搭建」装出来的，`online-mode=false`、`white-list=true`，方便离线账号测白名单 / OP / 封禁）。和生产三服务（25565 / 8080 / 8787 + `\\.\pipe\vinenode`）完全隔开。`test-instance\pipe.mjs` 可以直接往测试管道发一条协议请求，`cdp.mjs` 是界面调试用的小脚本，两者都不进仓库。
 
 ```powershell
 $env:VINENODE_DATA = 'C:\VineTurtleStudio\Projects\local-tools\VineNode\test-instance\data'
