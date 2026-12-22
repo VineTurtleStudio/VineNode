@@ -296,7 +296,7 @@ impl Daemon {
                 }
                 None => Response::err(format!("unknown service '{id}'")),
             },
-            Request::SetBackupSchedule { id, enabled, interval_hours, keep } => {
+            Request::SetBackupSchedule { id, enabled, interval_hours, keep, offsite_dir } => {
                 if self.find(&id).is_none() {
                     return Response::err(format!("unknown service '{id}'"));
                 }
@@ -307,6 +307,12 @@ impl Daemon {
                     return Response::err("保留份数应为 1–200");
                 }
                 let mut sched = crate::config::load_schedule(&self.data_dir, &id);
+                if let Some(off) = &offsite_dir {
+                    match crate::config::check_offsite_dir(off) {
+                        Ok(clean) => sched.offsite_dir = clean,
+                        Err(e) => return Response::err(e),
+                    }
+                }
                 let was_enabled = sched.enabled;
                 sched.enabled = enabled;
                 sched.interval_hours = interval_hours;
@@ -324,7 +330,7 @@ impl Daemon {
                 audit(
                     &self.data_dir,
                     &id,
-                    &format!("backup schedule: enabled={enabled} every {interval_hours}h keep {keep}"),
+                    &format!("backup schedule: enabled={enabled} every {interval_hours}h keep {keep} offsite={}", sched.offsite_dir),
                 );
                 Response::ok(crate::config::schedule_json(&sched))
             }
@@ -353,7 +359,26 @@ impl Daemon {
             Request::BackupCreate { id } => match self.cfg_of(&id) {
                 Some(cfg) => {
                     let data_dir = self.data_dir.clone();
-                    match tokio::task::spawn_blocking(move || crate::config::create_backup_hot(&data_dir, &cfg)).await {
+                    let sched = crate::config::load_schedule(&self.data_dir, &id);
+                    match tokio::task::spawn_blocking(move || {
+                        let offsite_dir = sched.offsite_dir.clone();
+                        let keep = sched.keep.max(1);
+                        let mut v = crate::config::create_backup_hot(&data_dir, &cfg)?;
+                        let file = v["file"].as_str().unwrap_or("").to_string();
+                        if !offsite_dir.trim().is_empty() {
+                            // 异地副本失败不影响主备份：结果里带 offsite_error 让界面提示
+                            match crate::config::copy_offsite(&data_dir, &cfg.id, &file, &offsite_dir) {
+                                Ok(p) => {
+                                    crate::config::prune_offsite(&offsite_dir, keep);
+                                    v["offsite"] = json!(p);
+                                }
+                                Err(e) => v["offsite_error"] = json!(e),
+                            }
+                        }
+                        Ok::<_, String>(v)
+                    })
+                    .await
+                    {
                         Ok(Ok(v)) => Response::ok(v),
                         Ok(Err(e)) => Response::err(e),
                         Err(e) => Response::err(format!("backup task failed: {e}")),

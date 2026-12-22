@@ -37,7 +37,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
   const [busy, setBusy] = useState(false);
 
   const [sched, setSched] = useState<BackupSchedule | null>(null);
-  const [schedDraft, setSchedDraft] = useState<{ enabled: boolean; interval_hours: number; keep: number } | null>(null);
+  const [schedDraft, setSchedDraft] = useState<{ enabled: boolean; interval_hours: number; keep: number; offsite_dir: string } | null>(null);
   const [schedErr, setSchedErr] = useState('');
   const [rconCfg, setRconCfg] = useState<RconConfig | null>(null);
   const [worlds, setWorlds] = useState<WorldsData | null>(null);
@@ -55,7 +55,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     const used = new Set(taskDraft.map((t) => t.id));
     let n = 1;
     while (used.has(`t${n}`)) n++;
-    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', announce_secs: 60, enabled: true, last_fired: null }]);
+    setTaskDraft([...taskDraft, { id: `t${n}`, kind: 'restart', time: '04:00', command: '', announce_secs: 60, backup_before_restart: false, enabled: true, last_fired: null }]);
   };
 
   const patchTask = (i: number, patch: Partial<DailyTask>) => {
@@ -89,7 +89,7 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     if (s.ok && s.data) {
       const sd = s.data as BackupSchedule;
       setSched(sd);
-      setSchedDraft({ enabled: sd.enabled, interval_hours: sd.interval_hours, keep: sd.keep });
+      setSchedDraft({ enabled: sd.enabled, interval_hours: sd.interval_hours, keep: sd.keep, offsite_dir: sd.offsite_dir ?? '' });
       setSchedErr('');
     } else {
       setSched(null);
@@ -123,21 +123,22 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     !!schedDraft &&
     (schedDraft.enabled !== sched.enabled ||
       schedDraft.interval_hours !== sched.interval_hours ||
-      schedDraft.keep !== sched.keep);
+      schedDraft.keep !== sched.keep ||
+      schedDraft.offsite_dir.trim() !== (sched.offsite_dir ?? ''));
 
   const saveSchedule = async () => {
     if (!schedDraft) return;
     setBusy(true);
-    const res = await api.setBackupSchedule(service.id, schedDraft.enabled, schedDraft.interval_hours, schedDraft.keep);
+    const res = await api.setBackupSchedule(service.id, schedDraft.enabled, schedDraft.interval_hours, schedDraft.keep, schedDraft.offsite_dir.trim());
     setBusy(false);
     if (!res.ok) {
       onNotice(res.error ?? '保存定时备份设置失败');
       return;
     }
     onNotice(
-      schedDraft.enabled
+      (schedDraft.enabled
         ? `已开启定时备份：${INTERVALS.find(([h]) => h === schedDraft.interval_hours)?.[1] ?? `每 ${schedDraft.interval_hours} 小时`}一次，保留最近 ${schedDraft.keep} 份。${sched?.enabled ? '' : '几秒后会先做第一份。'}`
-        : '已关闭定时备份。',
+        : '已关闭定时备份。') + (schedDraft.offsite_dir.trim() ? ` 异地副本目录：${schedDraft.offsite_dir.trim()}` : ''),
     );
     await load();
   };
@@ -161,6 +162,8 @@ export default function BackupView({ service, onNotice, ask }: Props) {
     if (worlds) parts.push(`含 ${worlds}${cfgCount > 0 ? ` + ${cfgCount} 个配置文件` : ''}`);
     if (r.hot) parts.push('已 RCON 刷盘');
     else if (r.note) parts.push(r.note);
+    if (r.offsite) parts.push(`异地副本已写入 ${r.offsite}`);
+    else if (r.offsite_error) parts.push(`异地副本失败：${r.offsite_error}`);
     onNotice(parts.join('；'));
     await load();
   };
@@ -311,13 +314,25 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                 />
                 <span className="hint">只保留最新的 N 份 zip，多出的旧备份会被自动删除</span>
               </div>
+              <div className="field" style={{ gridColumn: '1 / -1' }}>
+                <label>异地副本目录（选填）</label>
+                <input
+                  className="txt"
+                  placeholder="例如 D:\VineNodeBackups 或移动硬盘 / 网盘同步目录；留空 = 不复制"
+                  value={schedDraft.offsite_dir}
+                  onChange={(e) => setSchedDraft({ ...schedDraft, offsite_dir: e.target.value })}
+                />
+                <span className="hint">
+                  每次备份（定时、重启前备份、手动立即备份）完成后会把 zip 再复制一份到这里，并按同样的保留份数清理这里的旧 world-*.zip；目录不存在会自动创建，只动 world-*.zip，别的文件不碰
+                </span>
+              </div>
             </div>
             <div className="card-foot">
               {schedDirty && <span className="dirty">定时备份设置有修改</span>}
               <button
                 className="btn"
                 disabled={!schedDirty || busy}
-                onClick={() => setSchedDraft({ enabled: sched.enabled, interval_hours: sched.interval_hours, keep: sched.keep })}
+                onClick={() => setSchedDraft({ enabled: sched.enabled, interval_hours: sched.interval_hours, keep: sched.keep, offsite_dir: sched.offsite_dir ?? '' })}
               >
                 放弃
               </button>
@@ -391,6 +406,14 @@ export default function BackupView({ service, onNotice, ask }: Props) {
                           }}
                         />
                         秒公告
+                      </label>
+                      <label className="chk task-announce" title="到点后先做一次热备份，备份完成再开始公告/重启；备份失败仍按计划重启">
+                        <input
+                          type="checkbox"
+                          checked={!!t.backup_before_restart}
+                          onChange={(e) => patchTask(i, { backup_before_restart: e.target.checked })}
+                        />
+                        <span>重启前先备份</span>
                       </label>
                     </span>
                   ) : (

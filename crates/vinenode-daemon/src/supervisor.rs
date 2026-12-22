@@ -622,6 +622,8 @@ async fn run_service(
             ctrl = rx.recv() => {
                 match ctrl {
                     Some(Ctrl::Start(reply)) => {
+                        // 重新读一遍共享配置：刚保存的运行设置（如 Java 路径）可能晚于本轮的 cfg 快照，避免用旧值启动
+                        let cfg: ServiceConfig = shared.lock().unwrap().cfg.clone();
                         if child.is_some() {
                             let _ = reply.send(Err("already running".into()));
                         } else if let Some(pid) = adopted_pid {
@@ -691,6 +693,7 @@ async fn run_service(
                         }
                     }
                     Some(Ctrl::Restart(reply)) => {
+                        let cfg: ServiceConfig = shared.lock().unwrap().cfg.clone();
                         restart_at = None;
                         planned_restart = None;
                         dead_since = None;
@@ -1007,6 +1010,34 @@ async fn run_service(
                             }
                             "restart" => {
                                 if child.is_some() && restart_at.is_none() && planned_restart.is_none() && !stopping {
+                                    if t.backup_before_restart {
+                                        push_line(&shared, 3, &format!("--- 定时任务 {}：重启前先备份世界 ---", t.time), false);
+                                        let d = data_dir.clone();
+                                        let c = cfg.clone();
+                                        let res = tokio::task::spawn_blocking(move || config_mod::create_backup_hot(&d, &c))
+                                            .await
+                                            .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                        match res {
+                                            Ok(v) => {
+                                                let _ = config_mod::prune_backups(&data_dir, &cfg.id, sched.keep.max(1));
+                                                let stamp = Local::now().to_rfc3339();
+                                                config_mod::touch_last_run(&data_dir, &cfg.id, &stamp);
+                                                shared.lock().unwrap().backup.last_run_at = Some(stamp);
+                                                let file = v["file"].as_str().unwrap_or("").to_string();
+                                                let off = match config_mod::sync_offsite(&data_dir, &cfg.id, &file, &sched) {
+                                                    Ok(Some(p)) => format!("，异地副本 {p}"),
+                                                    Ok(None) => String::new(),
+                                                    Err(e) => format!("，异地副本失败：{e}"),
+                                                };
+                                                push_line(&shared, 3, &format!("--- 重启前备份完成：{}（{} 字节{off}）---", file, v["bytes"]), false);
+                                                audit(&data_dir, &cfg.id, &format!("pre-restart backup: {file} hot={}", v["hot"]));
+                                            }
+                                            Err(e) => {
+                                                push_line(&shared, 3, &format!("--- 重启前备份失败：{e}（仍按计划重启）---"), false);
+                                                log_daemon(&data_dir, &format!("{}: pre-restart backup failed: {e}", cfg.id));
+                                            }
+                                        }
+                                    }
                                     if t.announce_secs > 0 {
                                         let marks = countdown_marks(t.announce_secs);
                                         planned_restart = Some((now_inst + Duration::from_secs(t.announce_secs), marks));
@@ -1048,6 +1079,15 @@ async fn run_service(
                                 config_mod::touch_last_run(&data_dir, &cfg.id, &stamp);
                                 shared.lock().unwrap().backup.last_run_at = Some(stamp);
                                 let extra = if removed.is_empty() { String::new() } else { format!("，清理旧备份 {}", removed.len()) };
+                                let file = v["file"].as_str().unwrap_or("").to_string();
+                                let off = match config_mod::sync_offsite(&data_dir, &cfg.id, &file, &sched) {
+                                    Ok(Some(p)) => format!("，异地副本 {p}"),
+                                    Ok(None) => String::new(),
+                                    Err(e) => {
+                                        log_daemon(&data_dir, &format!("{}: offsite copy failed: {e}", cfg.id));
+                                        format!("，异地副本失败：{e}")
+                                    }
+                                };
                                 let flush = if v["hot"].as_bool() == Some(true) {
                                     "，已 RCON 刷盘".to_string()
                                 } else if let Some(n) = v["note"].as_str() {
@@ -1056,8 +1096,8 @@ async fn run_service(
                                     String::new()
                                 };
                                 let worlds = v["worlds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("+")).unwrap_or_default();
-                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节，含 {worlds}{flush}{extra}）---", v["file"], v["bytes"]), false);
-                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {} worlds={worlds} hot={}", v["file"], v["hot"]));
+                                push_line(&shared, 3, &format!("--- 定时备份完成：{}（{} 字节，含 {worlds}{flush}{extra}{off}）---", file, v["bytes"]), false);
+                                audit(&data_dir, &cfg.id, &format!("scheduled backup: {file} worlds={worlds} hot={} offsite={}", v["hot"], !off.is_empty()));
                             }
                             Err(e) => {
                                 push_line(&shared, 3, &format!("--- 定时备份失败：{e} ---"), false);

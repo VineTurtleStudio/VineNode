@@ -610,13 +610,16 @@ pub struct BackupSchedule {
     pub interval_hours: u64,
     #[serde(default = "default_keep")]
     pub keep: usize,
+    /// 异地副本目录（空 = 不做异地副本）
+    #[serde(default)]
+    pub offsite_dir: String,
     #[serde(default)]
     pub last_run_at: Option<String>,
 }
 
 impl Default for BackupSchedule {
     fn default() -> Self {
-        Self { enabled: false, interval_hours: default_interval_hours(), keep: default_keep(), last_run_at: None }
+        Self { enabled: false, interval_hours: default_interval_hours(), keep: default_keep(), offsite_dir: String::new(), last_run_at: None }
     }
 }
 
@@ -652,8 +655,81 @@ pub fn schedule_json(s: &BackupSchedule) -> Value {
         "enabled": s.enabled,
         "interval_hours": s.interval_hours,
         "keep": s.keep,
+        "offsite_dir": s.offsite_dir,
         "last_run_at": s.last_run_at,
     })
+}
+
+/// 校验异地目录：空串表示关闭；非空必须是绝对路径（未存在则创建）。
+pub fn check_offsite_dir(dir: &str) -> Result<String, String> {
+    let d = dir.trim();
+    if d.is_empty() {
+        return Ok(String::new());
+    }
+    let p = PathBuf::from(d);
+    if !p.is_absolute() {
+        return Err("异地备份目录要填绝对路径，例如 D:\\VineNodeBackups".into());
+    }
+    std::fs::create_dir_all(&p).map_err(|e| format!("创建异地备份目录失败：{e}"))?;
+    Ok(p.display().to_string())
+}
+
+/// 把刚生成的 zip 复制到异地目录；先写 .part 再改名，避免中断留下半截文件。
+pub fn copy_offsite(data_dir: &Path, id: &str, file: &str, offsite_dir: &str) -> Result<String, String> {
+    let off = offsite_dir.trim();
+    let src = backup_dir(data_dir, id).join(file);
+    if !src.is_file() {
+        return Err(format!("源备份不存在：{file}"));
+    }
+    let off_path = PathBuf::from(off);
+    std::fs::create_dir_all(&off_path).map_err(|e| format!("创建异地目录失败：{e}"))?;
+    let dst = off_path.join(file);
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&src), std::fs::canonicalize(&off_path)) {
+        if a.parent() == Some(b.as_path()) {
+            return Ok(dst.display().to_string());
+        }
+    }
+    let tmp = off_path.join(format!("{file}.part"));
+    std::fs::copy(&src, &tmp).map_err(|e| format!("复制到异地目录失败：{e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入异地副本失败：{e}"));
+    }
+    Ok(dst.display().to_string())
+}
+
+/// 清理异地目录里多出的旧副本，只动 `world-*.zip`，别的文件不碰。
+pub fn prune_offsite(offsite_dir: &str, keep: usize) -> Vec<String> {
+    let off = PathBuf::from(offsite_dir.trim());
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(&off) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|x| x.to_str()) == Some("zip")
+                    && p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("world-")).unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    let mut removed = Vec::new();
+    for p in files.into_iter().skip(keep.max(1)) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed.push(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        }
+    }
+    removed
+}
+
+/// 备份成功后按计划复制异地副本并清理旧副本；未设置异地目录返回 Ok(None)。
+pub fn sync_offsite(data_dir: &Path, id: &str, file: &str, sched: &BackupSchedule) -> Result<Option<String>, String> {
+    if sched.offsite_dir.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = copy_offsite(data_dir, id, file, &sched.offsite_dir)?;
+    prune_offsite(&sched.offsite_dir, sched.keep.max(1));
+    Ok(Some(path))
 }
 
 /// 只保留最新的 `keep` 份备份（文件名带时间戳，按名字倒序即新到旧），返回被删掉的文件名。

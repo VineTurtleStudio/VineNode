@@ -18,6 +18,9 @@ pub struct DailyTask {
     /// 仅 restart 任务：提前多少秒在游戏内公告（0 = 到点直接重启）
     #[serde(default)]
     pub announce_secs: u64,
+    /// 仅 restart 任务：重启前先做一次热备份
+    #[serde(default)]
+    pub backup_before_restart: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 上次触发的日期（YYYY-MM-DD），保证一天只触发一次
@@ -100,6 +103,7 @@ pub fn set(data_dir: &Path, id: &str, mut tasks: Vec<DailyTask>) -> Result<Vec<D
         t.command = t.command.trim().to_string();
         if t.kind != "restart" {
             t.announce_secs = 0;
+            t.backup_before_restart = false;
         }
         if let Some(o) = old.iter().find(|o| o.id == t.id) {
             // 时间或类型改了就当新任务处理，当天允许再次触发

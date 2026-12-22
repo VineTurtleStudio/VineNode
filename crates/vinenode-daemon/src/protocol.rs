@@ -54,7 +54,15 @@ pub enum Request {
     Backups { id: String },
     /// Automatic world-backup schedule (backup.json).
     BackupSchedule { id: String },
-    SetBackupSchedule { id: String, enabled: bool, interval_hours: u64, keep: usize },
+    SetBackupSchedule {
+        id: String,
+        enabled: bool,
+        interval_hours: u64,
+        keep: usize,
+        /// 异地副本目录（空 = 关闭；不传时保留原值）
+        #[serde(default)]
+        offsite_dir: Option<String>,
+    },
     BackupCreate { id: String },
     BackupRestore { id: String, file: String },
     BackupDelete { id: String, file: String },

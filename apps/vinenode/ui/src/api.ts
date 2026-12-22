@@ -134,6 +134,7 @@ export type BackupSchedule = {
   enabled: boolean;
   interval_hours: number;
   keep: number;
+  offsite_dir: string;
   last_run_at: string | null;
 };
 
@@ -180,8 +181,8 @@ export function randomPassword(len = 16): string {
 
 export const api = {
   backupSchedule: (id: string) => vn({ cmd: 'backup-schedule', id }),
-  setBackupSchedule: (id: string, enabled: boolean, interval_hours: number, keep: number) =>
-    vn({ cmd: 'set-backup-schedule', id, enabled, interval_hours, keep }),
+  setBackupSchedule: (id: string, enabled: boolean, interval_hours: number, keep: number, offsite_dir: string) =>
+    vn({ cmd: 'set-backup-schedule', id, enabled, interval_hours, keep, offsite_dir }),
   players: (id: string) => vn({ cmd: 'players', id }),
   playerAction: (id: string, action: PlayerAction, target: string, extra: { level?: number; reason?: string } = {}) =>
     vn({ cmd: 'player-action', id, action, target, ...extra }),
@@ -395,6 +396,7 @@ export type DailyTask = {
   time: string;
   command: string;
   announce_secs?: number;
+  backup_before_restart?: boolean;
   enabled: boolean;
   last_fired?: string | null;
 };
@@ -406,6 +408,8 @@ export type BackupResult = {
   configs?: string[];
   hot?: boolean;
   note?: string;
+  offsite?: string;
+  offsite_error?: string;
 };
 export type WorldItem = { name: string; is_main: boolean; bytes: number; modified: string | null };
 export type WorldsData = { workdir: string; main: string; items: WorldItem[] };
