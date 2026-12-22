@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, fmtBytes, fmtUptime, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
+import { api, DaemonInfo, desktopNotify, fmtBytes, fmtUptime, McPing, mcPing, portBusy, portOwner, PortOwner, ServiceStatus, STATUS_LABEL } from './api';
 import TerminalView from './TerminalView';
 import ConfigView from './ConfigView';
 import BackupView from './BackupView';
@@ -32,7 +32,12 @@ export default function App() {
   const [portInUse, setPortInUse] = useState<boolean>(false);
   const [portHolder, setPortHolder] = useState<PortOwner | null>(null);
   const [ping, setPing] = useState<McPing | null>(null);
+  const [daemon, setDaemon] = useState<DaemonInfo | null>(null);
+  const [notifyOn, setNotifyOn] = useState<boolean>(() => window.localStorage.getItem('vn_notify') !== '0');
   const noticeTimer = useRef<number | undefined>(undefined);
+  const prevStatus = useRef<Record<string, string>>({});
+  const prevConn = useRef<boolean | null>(null);
+  const tickCount = useRef(0);
 
   const toast = useCallback((msg: string) => {
     setNotice(msg);
@@ -40,26 +45,66 @@ export default function App() {
     noticeTimer.current = window.setTimeout(() => setNotice(''), 6000);
   }, []);
 
+  const pushDesktop = useCallback((title: string, body: string) => {
+    if (window.localStorage.getItem('vn_notify') === '0') return;
+    void desktopNotify(title, body);
+  }, []);
+
+  const toggleNotify = () => {
+    setNotifyOn((v) => {
+      const n = !v;
+      window.localStorage.setItem('vn_notify', n ? '1' : '0');
+      return n;
+    });
+  };
+
   const tick = useCallback(async () => {
     try {
       const res = await api.status();
       if (res.ok && Array.isArray(res.data)) {
-        setServices(res.data as ServiceStatus[]);
+        const list = res.data as ServiceStatus[];
+        // 桌面通知：运行中的服务掉线 / 被熔断 / 启动失败时提醒一次
+        for (const s of list) {
+          const before = prevStatus.current[s.id];
+          if (before && (before === 'running' || before === 'starting') && (s.status === 'crashed' || s.status === 'stopped' || s.status === 'backoff')) {
+            const kind = s.last_exit?.kind;
+            if (s.status === 'crashed' || kind === 'crash' || kind === 'oom' || kind === 'spawn-failed' || kind === 'external-exit') {
+              const why = kind === 'oom' ? '内存不足' : kind === 'spawn-failed' ? '启动失败' : kind === 'crash' ? '异常退出' : s.status === 'crashed' ? '连续失败已熔断' : '进程退出';
+              pushDesktop(`VineNode：${s.name} 已停止`, `${why}${s.last_exit?.hint ? ' — ' + s.last_exit.hint : ''}${s.status === 'crashed' ? '（已熔断，不会自动重启）' : ''}`);
+            }
+          }
+          prevStatus.current[s.id] = s.status;
+        }
+        setServices(list);
+        const wasConnected = prevConn.current;
+        prevConn.current = true;
+        if (wasConnected === false) pushDesktop('VineNode：守护进程已恢复连接', 'vined 重新连上了，服务状态已同步。');
         setConnected(true);
         setConnError('');
         setSelectedId((cur) => {
-          if (cur && res.data.some((s: ServiceStatus) => s.id === cur)) return cur;
-          return res.data[0]?.id ?? null;
+          if (cur && list.some((s) => s.id === cur)) return cur;
+          return list[0]?.id ?? null;
         });
+        // 守护信息（版本 / PID / 运行时长）每 15 秒刷新一次
+        if (tickCount.current % 15 === 0) {
+          void api.daemonInfo().then((r) => {
+            if (r.ok && r.data) setDaemon(r.data as DaemonInfo);
+          });
+        }
+        tickCount.current++;
       } else {
+        if (prevConn.current === true) pushDesktop('VineNode：与 vined 的连接断开', '守护进程可能已退出，服务可能仍在运行，请打开 VineNode 检查。');
+        prevConn.current = false;
         setConnected(false);
         setConnError(res.error ?? '未知错误');
       }
     } catch (e) {
+      if (prevConn.current === true) pushDesktop('VineNode：与 vined 的连接断开', '守护进程可能已退出，请打开 VineNode 检查。');
+      prevConn.current = false;
       setConnected(false);
       setConnError(String(e));
     }
-  }, []);
+  }, [pushDesktop]);
 
   useEffect(() => {
     void tick();
@@ -198,13 +243,31 @@ export default function App() {
           </button>
         </div>
         <div className="conn">
-          {connected === true && <span className="conn-ok">● vined 已连接</span>}
+          {connected === true && (
+            <span
+              className="conn-ok"
+              title={
+                daemon
+                  ? `vined v${daemon.version} · PID ${daemon.pid} · 已运行 ${fmtUptime(daemon.uptime_secs)} · ${daemon.running}/${daemon.services} 个服务在线\n数据目录：${daemon.data_dir}`
+                  : undefined
+              }
+            >
+              ● vined 已连接{daemon ? <span className="conn-ver">v{daemon.version}</span> : null}
+            </span>
+          )}
           {connected === false && (
             <span className="conn-bad" title={connError}>
               ● vined 未连接 —— 请确认守护进程已启动（vined daemon）
             </span>
           )}
           {connected === null && <span className="conn-wait">连接中…</span>}
+          <button
+            className={`bell-btn ${notifyOn ? 'on' : ''}`}
+            title={notifyOn ? '桌面通知：开（服务异常退出 / 守护断开时弹系统通知）' : '桌面通知：关'}
+            onClick={toggleNotify}
+          >
+            {notifyOn ? '🔔' : '🔕'}
+          </button>
         </div>
       </header>
 

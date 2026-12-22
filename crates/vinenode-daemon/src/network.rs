@@ -365,6 +365,67 @@ fn cloudflare_status(cfg: &NetworkConfig) -> Result<Value, String> {
     }))
 }
 
+// ---------- SRV apply (one-click fix) ----------
+
+/// 按当前网络设置把 SRV 记录写入 Cloudflare：没有就新建，参数不一致就改成设置里的目标与端口。
+pub fn apply_dns(data_dir: &Path) -> Result<Value, String> {
+    let cfg = load_or_init(data_dir);
+    let want = fqdn(&cfg, &cfg.srv_name);
+    if cfg.srv_name.trim().is_empty() {
+        return Err("还没有填写 SRV 记录名（例如 _minecraft._tcp.mc）".into());
+    }
+    if cfg.srv_target.trim().is_empty() || cfg.srv_target.chars().any(|c| c.is_whitespace()) {
+        return Err("SRV 目标主机为空或包含空格".into());
+    }
+    if cfg.srv_port == 0 {
+        return Err("SRV 目标端口不能为 0".into());
+    }
+    let rec = cf_call(&cfg, "GET", &format!("/zones/{}/dns_records?per_page=100&type=SRV&name={want}", cfg.zone_id), None)?;
+    let existing = simplify_records(&rec)
+        .into_iter()
+        .find(|r| r["type"] == "SRV" && norm(r["name"].as_str().unwrap_or("")) == want);
+    let data = json!({"type": 1, "priority": 0, "weight": 5, "port": cfg.srv_port, "target": cfg.srv_target});
+    match existing {
+        Some(r) => {
+            let same = r["port"].as_u64() == Some(cfg.srv_port as u64)
+                && r["target"].as_str().map(|t| norm(t) == norm(&cfg.srv_target)).unwrap_or(false);
+            if same {
+                return Ok(json!({
+                    "changed": false, "record": want, "target": cfg.srv_target, "port": cfg.srv_port,
+                    "message": format!("SRV 记录已一致：{want} → {}:{}，无需修改", cfg.srv_target, cfg.srv_port)
+                }));
+            }
+            let id = r["id"].as_str().unwrap_or("").to_string();
+            cf_call(
+                &cfg,
+                "PATCH",
+                &format!("/zones/{}/dns_records/{id}", cfg.zone_id),
+                Some(json!({"type": "SRV", "name": want, "data": data, "ttl": 1})),
+            )?;
+            Ok(json!({
+                "changed": true, "record": want, "target": cfg.srv_target, "port": cfg.srv_port,
+                "previous": {"target": r["target"], "port": r["port"]},
+                "message": format!("SRV 记录已修正为 {want} → {}:{}", cfg.srv_target, cfg.srv_port)
+            }))
+        }
+        None => {
+            let d = norm(&cfg.domain);
+            let relative = want.trim_end_matches(&format!(".{d}")).to_string();
+            let created = cf_call(
+                &cfg,
+                "POST",
+                &format!("/zones/{}/dns_records", cfg.zone_id),
+                Some(json!({"type": "SRV", "name": relative, "data": data, "ttl": 1})),
+            )?;
+            Ok(json!({
+                "changed": true, "created": true, "record": want, "target": cfg.srv_target, "port": cfg.srv_port,
+                "record_id": created["result"]["id"],
+                "message": format!("已新建 SRV 记录：{want} → {}:{}", cfg.srv_target, cfg.srv_port)
+            }))
+        }
+    }
+}
+
 // ---------- DDNS sync ----------
 
 pub fn ddns_sync(data_dir: &Path) -> Result<Value, String> {

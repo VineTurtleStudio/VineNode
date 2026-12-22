@@ -15,6 +15,7 @@ pub struct Daemon {
     pub data_dir: PathBuf,
     services: Mutex<Vec<ServiceHandle>>,
     pub job: builder::JobRef,
+    started_at: chrono::DateTime<Local>,
 }
 
 impl Daemon {
@@ -40,7 +41,7 @@ impl Daemon {
         }
         // make sure network settings file exists (imports legacy ddns config on first run)
         let _ = network::load_or_init(data_dir);
-        Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job() }
+        Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job(), started_at: Local::now() }
     }
 
     pub fn statuses(&self) -> Vec<ServiceStatus> {
@@ -623,6 +624,33 @@ impl Daemon {
                     Ok(v) => Response::ok(v),
                     Err(e) => Response::err(format!("network status failed: {e}")),
                 }
+            }
+            Request::NetworkApplyDns => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || network::apply_dns(&data_dir)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "network", &format!("dns apply: {}", v["message"].as_str().unwrap_or("")));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("dns apply failed: {e}")),
+                }
+            }
+            Request::DaemonInfo => {
+                let started = self.started_at;
+                let uptime = (chrono::Local::now() - started).num_seconds().max(0) as u64;
+                let services = self.statuses();
+                let running = services.iter().filter(|s| s.status == "running" || s.status == "external").count();
+                Response::ok(json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                    "started_at": started.to_rfc3339(),
+                    "uptime_secs": uptime,
+                    "data_dir": self.data_dir.display().to_string(),
+                    "pipe": crate::protocol::pipe_name(),
+                    "services": services.len(),
+                    "running": running,
+                }))
             }
             Request::DdnsSync => {
                 let data_dir = self.data_dir.clone();

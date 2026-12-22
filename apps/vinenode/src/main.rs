@@ -396,6 +396,31 @@ fn rcon_blocking(port: u16, password: &str, command: &str) -> RconReply {
     RconReply { ok: true, output: output.trim().to_string(), error: None }
 }
 
+/// Windows 桌面通知（Toast）。不依赖额外插件：通过 PowerShell 调用系统 WinRT 通知接口。
+/// 失败只返回 false，不影响界面其它功能。
+#[tauri::command]
+async fn notify(title: String, body: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || notify_blocking(&title, &body)).await.unwrap_or(false)
+}
+
+fn notify_blocking(title: &str, body: &str) -> bool {
+    let ps = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; try {{ [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+$n=$t.GetElementsByTagName('text'); $n.Item(0).AppendChild($t.CreateTextNode('{}')) | Out-Null; $n.Item(1).AppendChild($t.CreateTextNode('{}')) | Out-Null; \
+$toast=[Windows.UI.Notifications.ToastNotification]::new($t); \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('VineNode').Show($toast); exit 0 }} catch {{ exit 1 }}",
+        ps(title),
+        ps(body)
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -417,7 +442,7 @@ fn portable_webview_profile() -> PathBuf {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping, rcon])
+        .invoke_handler(tauri::generate_handler![vn, port_busy, port_owner, mc_ping, rcon, notify])
         .setup(|app| {
             // If the daemon isn't already running, start it alongside the console.
             tauri::async_runtime::spawn(async move {

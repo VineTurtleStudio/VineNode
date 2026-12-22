@@ -32,6 +32,7 @@ export default function NetworkView({ onNotice }: Props) {
   const [showToken, setShowToken] = useState(false);
   const [saving, setSaving] = useState(false);
   const [ddnsBusy, setDdnsBusy] = useState(false);
+  const [dnsBusy, setDnsBusy] = useState(false);
   const [recFilter, setRecFilter] = useState('');
 
   const refresh = useCallback(async () => {
@@ -98,6 +99,18 @@ export default function NetworkView({ onNotice }: Props) {
     void refresh();
   };
 
+  const runApplyDns = async () => {
+    setDnsBusy(true);
+    const r = await api.networkApplyDns();
+    setDnsBusy(false);
+    if (!r.ok) {
+      onNotice(r.error ?? '写入 SRV 记录失败');
+      return;
+    }
+    onNotice(r.data?.message ?? 'SRV 记录已处理');
+    void refresh();
+  };
+
   const copyAddress = async () => {
     const addr = status?.connect.address ?? '';
     if (!addr) return;
@@ -150,6 +163,11 @@ export default function NetworkView({ onNotice }: Props) {
               </button>
             </div>
             <div className="hint">{status.connect.hint}</div>
+            {ddns && ddns.record_ip == null && srv?.match === true && (
+              <div className="hint">
+                当前靠 SRV 指向樱花隧道，不需要 A 记录即可进服；如果之后想走直连（樱花隧道不通时），再点下方 DDNS 的「新建 A 记录指向公网 IP」，朋友用 <span className="mono">{status.mc_host}:{draft.local_port}</span> 也能进。
+              </div>
+            )}
             {status.connect.srv && (
               <div className="srv-line">
                 SRV 记录 <span className="mono">{status.connect.srv.name}</span> → <span className="mono">{status.connect.srv.target}:{status.connect.srv.port}</span>
@@ -205,8 +223,26 @@ export default function NetworkView({ onNotice }: Props) {
                   )}
                   <div className="hint">
                     期望：{srv.expected.target}:{srv.expected.port}
-                    {srv.match === false ? '（与当前记录不同，需要到 Cloudflare 修改或核对下方设置）' : ''}
+                    {srv.match === false ? '（与当前记录不同，点下面的按钮可一键改成设置里的参数）' : ''}
                   </div>
+                </div>
+              )}
+              {cf?.ok && srv && (
+                <div className="status-actions">
+                  <button
+                    className={`btn small ${srv.match === true ? '' : 'primary'}`}
+                    disabled={dnsBusy || srv.match === true || dirtyFields.some((k) => ['domain', 'srv_name', 'srv_target', 'srv_port', 'zone_id', 'api_token'].includes(k))}
+                    title={
+                      dirtyFields.some((k) => ['domain', 'srv_name', 'srv_target', 'srv_port', 'zone_id', 'api_token'].includes(k))
+                        ? '下方网络设置里有未保存的修改，请先保存设置再写入'
+                        : srv.match === true
+                          ? 'SRV 记录已经和设置一致'
+                          : '在 Cloudflare 里新建或修正 SRV 记录，指向设置里的目标与端口'
+                    }
+                    onClick={() => void runApplyDns()}
+                  >
+                    {dnsBusy ? '写入中…' : srv.match === true ? 'SRV 已一致' : srv.record ? '修正 SRV 记录' : '一键写入 SRV 记录'}
+                  </button>
                 </div>
               )}
             </div>

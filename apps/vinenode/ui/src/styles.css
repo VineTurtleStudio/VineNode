@@ -2287,3 +2287,10 @@ input[type='checkbox'] {
 .upd-tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-family: inherit; color: #1a1300; background: linear-gradient(135deg, #ffd166, #f6a821); font-weight: 600; vertical-align: 1px; }
 .world-new { margin: 4px 0 12px; }
 @media (max-width: 900px) { .import-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ---- 0.2.8: daemon info pill / notify bell ---- */
+.conn { display: flex; align-items: center; gap: 8px; }
+.conn-ver { margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; background: rgba(255, 255, 255, 0.08); color: #b9c7d6; }
+.bell-btn { border: 1px solid rgba(255, 255, 255, 0.1); background: rgba(255, 255, 255, 0.04); color: #8b95a7; border-radius: 8px; padding: 4px 8px; font-size: 14px; line-height: 1; cursor: pointer; }
+.bell-btn.on { color: #ffd166; border-color: rgba(255, 209, 102, 0.35); background: rgba(255, 209, 102, 0.08); }
+.bell-btn:hover { border-color: rgba(255, 255, 255, 0.25); }

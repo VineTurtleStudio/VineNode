@@ -1,5 +1,25 @@
 import { invoke } from '@tauri-apps/api/core';
 
+export type DaemonInfo = {
+  version: string;
+  pid: number;
+  started_at: string;
+  uptime_secs: number;
+  data_dir: string;
+  pipe: string;
+  services: number;
+  running: number;
+};
+
+/** Windows 桌面通知（Toast），失败返回 false。 */
+export async function desktopNotify(title: string, body: string): Promise<boolean> {
+  try {
+    return await invoke<boolean>('notify', { title, body });
+  } catch {
+    return false;
+  }
+}
+
 export type ExitInfo = {
   at: string;
   code: number | null;
@@ -210,6 +230,8 @@ export const api = {
   networkConfig: () => vn({ cmd: 'network-config' }),
   setNetworkConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-network-config', patch }),
   networkStatus: () => vn({ cmd: 'network-status' }),
+  networkApplyDns: () => vn({ cmd: 'network-apply-dns' }),
+  daemonInfo: () => vn({ cmd: 'daemon-info' }),
   ddnsSync: () => vn({ cmd: 'ddns-sync' }),
 };
 

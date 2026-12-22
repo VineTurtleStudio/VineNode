@@ -104,7 +104,10 @@ pub enum Request {
     NetworkConfig,
     SetNetworkConfig { patch: Value },
     NetworkStatus,
+    NetworkApplyDns,
     DdnsSync,
+    /// Daemon health/version info for the GUI status pill.
+    DaemonInfo,
     Shutdown,
 }
 
