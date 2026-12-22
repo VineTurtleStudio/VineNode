@@ -1,7 +1,9 @@
 import { ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, DnsRecord, NetworkConfig, NetworkStatus } from './api';
+import TunnelsCard from './TunnelsCard';
 
-type Props = { onNotice: (msg: string) => void };
+type Ask = (d: { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> | void }) => void;
+type Props = { onNotice: (msg: string) => void; ask: Ask };
 
 const EMPTY_DRAFT: NetworkConfig = {
   domain: '',
@@ -22,7 +24,7 @@ function Badge({ ok, warn, children }: { ok: boolean; warn?: boolean; children: 
   return <span className={`badge ${ok ? 'ok' : warn ? 'warn' : 'bad'}`}>{children}</span>;
 }
 
-export default function NetworkView({ onNotice }: Props) {
+export default function NetworkView({ onNotice, ask }: Props) {
   const [status, setStatus] = useState<NetworkStatus | null>(null);
   const [statusError, setStatusError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -332,6 +334,9 @@ export default function NetworkView({ onNotice }: Props) {
           </div>
         </section>
       )}
+
+      {/* ---- multi tunnel ---- */}
+      <TunnelsCard onNotice={onNotice} ask={ask} />
 
       {/* ---- DNS records ---- */}
       {cf?.ok && (

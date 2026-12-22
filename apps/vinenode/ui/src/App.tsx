@@ -406,7 +406,7 @@ export default function App() {
           )}
           {view === 'network' && (
             <section className="page-wrap">
-              <NetworkView onNotice={toast} />
+              <NetworkView onNotice={toast} ask={setDialog} />
             </section>
           )}
           {view === 'notify' && (

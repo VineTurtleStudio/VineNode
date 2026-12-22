@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 pub mod addons;
 pub mod builder;
 pub mod config;
@@ -13,5 +14,6 @@ pub mod protocol;
 pub mod rcon;
 pub mod settings;
 pub mod supervisor;
+pub mod tunnels;
 pub mod updates;
 pub mod tasks;

@@ -123,6 +123,11 @@ pub enum Request {
     /// Start a background install job ("from scratch" wizard). `spec.kind` = mc | vinechat | filebridge | custom.
     BuilderInstall { spec: Value },
     BuilderStatus,
+    /// 多隧道（多洞）：状态、保存 / 删除 / 启停（data/tunnels.toml）
+    TunnelsStatus,
+    TunnelSave { tunnel: Value },
+    TunnelDelete { id: String },
+    TunnelToggle { id: String, enabled: bool },
     NetworkConfig,
     SetNetworkConfig { patch: Value },
     NetworkStatus,

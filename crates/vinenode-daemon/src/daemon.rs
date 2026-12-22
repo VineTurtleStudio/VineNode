@@ -48,6 +48,8 @@ impl Daemon {
         crate::settings::recheck_loop(data_dir.to_path_buf());
         // 定时更新检测（settings.toml 的 update_check_hours，0 = 关闭）
         crate::updates::auto_loop(data_dir.to_path_buf());
+        // 多隧道总管（tunnels.toml 里有隧道才真正干活）
+        crate::tunnels::start(data_dir);
         Self { data_dir: data_dir.to_path_buf(), services: Mutex::new(services), job: builder::new_job(), started_at: Local::now() }
     }
 
@@ -715,6 +717,50 @@ impl Daemon {
                 }
             }
             Request::BuilderStatus => Response::ok(builder::status(&self.job)),
+            Request::TunnelsStatus => {
+                let data_dir = self.data_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::tunnels::status(&data_dir)).await {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err(format!("读取隧道状态失败：{e}")),
+                }
+            }
+            Request::TunnelSave { tunnel } => {
+                let data_dir = self.data_dir.clone();
+                let res = tokio::task::spawn_blocking(move || crate::tunnels::save_tunnel(&data_dir, tunnel)).await;
+                match res {
+                    Ok(Ok(v)) => {
+                        let id = v["tunnel"]["id"].as_str().unwrap_or("").to_string();
+                        audit(&self.data_dir, "network", &format!("tunnel saved: {id}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("保存隧道失败：{e}")),
+                }
+            }
+            Request::TunnelDelete { id } => {
+                let data_dir = self.data_dir.clone();
+                let sid = id.clone();
+                match tokio::task::spawn_blocking(move || crate::tunnels::delete_tunnel(&data_dir, &sid)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "network", &format!("tunnel deleted: {id}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("删除隧道失败：{e}")),
+                }
+            }
+            Request::TunnelToggle { id, enabled } => {
+                let data_dir = self.data_dir.clone();
+                let sid = id.clone();
+                match tokio::task::spawn_blocking(move || crate::tunnels::toggle_tunnel(&data_dir, &sid, enabled)).await {
+                    Ok(Ok(v)) => {
+                        audit(&self.data_dir, "network", &format!("tunnel {id}: enabled={enabled}"));
+                        Response::ok(v)
+                    }
+                    Ok(Err(e)) => Response::err(e),
+                    Err(e) => Response::err(format!("切换隧道失败：{e}")),
+                }
+            }
             Request::NetworkConfig => Response::ok(network::config_json(&self.data_dir)),
             Request::SetNetworkConfig { patch } => match network::apply_patch(&self.data_dir, &patch) {
                 Ok(cfg) => {

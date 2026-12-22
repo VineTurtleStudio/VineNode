@@ -247,6 +247,10 @@ export const api = {
   networkConfig: () => vn({ cmd: 'network-config' }),
   setNetworkConfig: (patch: Record<string, unknown>) => vn({ cmd: 'set-network-config', patch }),
   networkStatus: () => vn({ cmd: 'network-status' }),
+  tunnelsStatus: () => vn({ cmd: 'tunnels-status' }),
+  tunnelSave: (tunnel: TunnelConfig) => vn({ cmd: 'tunnel-save', tunnel }),
+  tunnelDelete: (id: string) => vn({ cmd: 'tunnel-delete', id }),
+  tunnelToggle: (id: string, enabled: boolean) => vn({ cmd: 'tunnel-toggle', id, enabled }),
   networkApplyDns: () => vn({ cmd: 'network-apply-dns' }),
   daemonInfo: () => vn({ cmd: 'daemon-info' }),
   ddnsSync: () => vn({ cmd: 'ddns-sync' }),
@@ -520,3 +524,61 @@ export function fmtUptime(secs: number | null | undefined): string {  if (secs =
   if (secs < 3600) return `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, '0')}s`;
   return `${Math.floor(secs / 3600)}h${String(Math.floor((secs % 3600) / 60)).padStart(2, '0')}m`;
 }
+export type TunnelConfig = {
+  id: string;
+  name: string;
+  provider: string;
+  region: string;
+  enabled: boolean;
+  service: string;
+  target_port: number;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+  exe: string;
+  args: string;
+  workdir: string;
+  bandwidth_kbps: number;
+  quota_gb: number;
+  max_conns: number;
+  weight: number;
+  note: string;
+};
+
+export type TunnelStatus = TunnelConfig & {
+  state: 'up' | 'down' | 'starting' | 'degraded' | 'stopped' | string;
+  proc_ok: boolean;
+  proc_pid: number | null;
+  proc_restarts: number;
+  proxy_ok: boolean;
+  proxy_error: string;
+  remote_ok: boolean;
+  latency_ms: number | null;
+  probe_at: number;
+  probe_error: string;
+  mc_version: string;
+  players_online: number | null;
+  players_max: number | null;
+  conns: number;
+  total_conns: number;
+  rej_quota: number;
+  rej_limit: number;
+  up_bytes: number;
+  down_bytes: number;
+  month_key: string;
+  month_up: number;
+  month_down: number;
+  month_total: number;
+  month_total_label: string;
+  quota_bytes: number;
+  quota_used_ratio: number;
+  last_error: string;
+};
+
+export type TunnelsData = {
+  config_file: string;
+  stats_file: string;
+  tunnels: TunnelStatus[];
+  count: number;
+  error: string | null;
+};
