@@ -1,0 +1,55 @@
+name: CI VineNode
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+
+  # ============================================================
+  # Windows 质量门禁：前端 typecheck + build，然后 cargo test --workspace
+  #   - VineNode 定位就是 Windows 10 / 11（命名管道、windows-sys），只跑 windows-latest。
+  #   - 不做 tauri build 打包；rustfmt / clippy 存量未跑基线，暂不设为阻断项。
+  # ============================================================
+  windows-quality:
+    name: Windows quality gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/vinenode/ui/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      # 先出前端 dist：tauri 在编译期会检查 frontendDist（ui/dist）并把前端产物嵌进 exe
+      - name: Frontend typecheck & build
+        working-directory: apps/vinenode/ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Rust tests
+        run: cargo test --workspace

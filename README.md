@@ -8,6 +8,8 @@
   <code>本地服务</code> · <code>Windows</code> · <code>Rust + Tauri 2</code>
 </p>
 
+[![CI](https://github.com/VineTurtleStudio/VineNode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/VineTurtleStudio/VineNode/actions/workflows/ci.yml)
+
 ---
 
 **VineNode** 把本机上长期运行的服务（Minecraft 服务器、VineChat、FileBridge 或任意自定义进程）收进同一个无窗口守护进程 `vined`，由桌面控制台 `VineNode.exe` 统一管理：看终端、改配置、启停服务、查崩溃原因、备份存档。绿色免安装，单个目录即可运行。
@@ -42,12 +44,14 @@
 ```powershell
 cargo build                                   # 调试构建：vined + VineNode
 cargo build --release                         # 产物：target\release\vined.exe、VineNode.exe
-cargo test -p vinenode-core                   # server.properties 读写测试
+cargo test --workspace                       # 单元测试（核心 + 守护进程）
 
 cd apps\vinenode\ui
 npm install
 npm run build                                 # 前端产物 ui\dist 在 cargo build 时嵌入 exe
 ```
+
+> CI：GitHub Actions 在 `windows-latest` 上执行质量门禁（`apps/vinenode/ui` 的 `npm ci` + `npm run typecheck` + `npm run build`，然后 `cargo test --workspace`）。工作流已配置，首次运行结果待 CI 验证；打包与 `rustfmt` / `clippy` 不在 CI 阻断范围内。
 
 前端产物会内嵌进 exe，运行时不需要 Node。构建完成后直接运行 `VineNode.exe`，或单独启动守护进程：
 
